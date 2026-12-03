@@ -1,0 +1,73 @@
+const text = new TextEncoder();
+const algorithm = { name: "ECDSA", namedCurve: "P-256" };
+const signatureAlgorithm = { name: "ECDSA", hash: "SHA-256" };
+const privateShape = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|(?<![A-Za-z0-9_-])(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{20,}|AIza[A-Za-z0-9_-]{25,}|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)|-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:https?:\/\/|[a-z]:[\\/])|(?<![A-Za-z0-9_-])pass(?:word)?\s*[:=：]\s*\S|CORE\.md|AGENTS\.md|Vault[/\\]|O\.R\.V\.I\.S\.-[a-z0-9-]+/i;
+
+function base64url(bytes) {
+  const view = new Uint8Array(bytes);
+  let binary = "";
+  for (const byte of view) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+export async function makePhoneKeys() {
+  return crypto.subtle.generateKey(algorithm, false, ["sign", "verify"]);
+}
+
+async function sign(privateKey, parts) {
+  return base64url(await crypto.subtle.sign(signatureAlgorithm, privateKey, text.encode(parts.join("\n"))));
+}
+
+export async function makePairing(code, deviceId, keys) {
+  if (!/^[A-Za-z0-9_-]{32}$/.test(code) || !/^[a-f0-9]{32}$/.test(deviceId)) {
+    throw new Error("登録番号を確認してください。");
+  }
+  const publicKey = base64url(await crypto.subtle.exportKey("raw", keys.publicKey));
+  const proof = await sign(keys.privateKey, ["ORVIS-PAIR/1", code, deviceId, publicKey]);
+  return { code, device_id: deviceId, public_key: publicKey, proof };
+}
+
+export async function makeRelayPairing(code, deviceId, keys) {
+  if (!/^[A-Za-z0-9_-]{32}$/.test(code) || !/^[a-f0-9]{32}$/.test(deviceId)) {
+    throw new Error("登録番号を確認してください。");
+  }
+  const lookup = await crypto.subtle.digest("SHA-256", text.encode(code));
+  const codeHash = Array.from(new Uint8Array(lookup), byte => byte.toString(16).padStart(2, "0")).join("");
+  const secret = await crypto.subtle.digest("SHA-256", text.encode("ORVIS-PAIR-KEY/2\n" + code));
+  const key = await crypto.subtle.importKey("raw", secret, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const publicKey = base64url(await crypto.subtle.exportKey("raw", keys.publicKey));
+  const parts = ["ORVIS-PAIR/2", codeHash, deviceId, publicKey];
+  const codeProof = base64url(await crypto.subtle.sign("HMAC", key, text.encode(parts.join("\n"))));
+  const proof = await sign(keys.privateKey, parts);
+  return { code_hash: codeHash, code_proof: codeProof, device_id: deviceId, public_key: publicKey, proof };
+}
+
+export async function signCommand(fields, privateKey) {
+  const { deviceId, counter, expiresAt, action, target = "", attempt = 0, body } = fields;
+  const payload = base64url(text.encode(JSON.stringify(body)));
+  const signature = await sign(privateKey, [
+    "ORVIS-PHONE/1", deviceId, counter, expiresAt, action, target, attempt, payload,
+  ]);
+  return { device_id: deviceId, counter, expires_at: expiresAt, action, target, attempt, payload, signature };
+}
+
+// Keep these checks before encoding or sending a draft. The PC rechecks it on receipt.
+const extraPrivateShapes = [
+  /(?<![A-Za-z0-9])Bearer\s+[A-Za-z0-9._-]{10,}|(?<![A-Za-z0-9_])(?:access_token|refresh_token|api_key|token|secret|password)\s*[:=]\s*[^\s&"']{6,}/i,
+  /(?<!\d)0[789]0[\s\-−ー]?\d{4}[\s\-−ー]?\d{4}(?!\d)|(?<!\d)0\d{1,4}[\s\-−ー]\d{1,4}[\s\-−ー]\d{3,4}(?!\d)/,
+  /(?<!\d)\d{4}[\s-]?\d{4}[\s-]?\d{4}(?:[\s-]?\d{4})?(?!\d)|(?:東京都|北海道|(?:京都|大阪)府|[一-龥]{2,3}県)[^\s、。]{1,12}[市区町村]/,
+  /\\\\[A-Za-z0-9_.-]+\\|\/(?:Users|home|etc|var)\/|(?<![A-Za-z0-9_])(?:Data|Projects|Vault|System|Playground|\.gemini|\.claude|\.codex)[/\\]|(?<!\d)\d{2}_[^\s、。]{2,}/i,
+  /02_Second_Brain|03_Core|05_User|ledger_|PLAUD|\.credentials|orvis-\d{8}-\d{6}-[0-9a-f]{4}/i,
+  /家計|経費|確定申告|口座残高|口座番号|残高|年収|月収|収入|借金|ローン|カード番号|クレジットカード|マイナンバー/,
+  /パスワード|暗証番号|通院|診察|処方|服薬|うつ病|鬱病|病院|クリニック|精神科|心療内科|薬を飲|投薬/,
+];
+
+export function cloudBody(draft, { consent, privateOnPc }) {
+  if (consent !== true || privateOnPc === true || typeof draft !== "string"
+      || !draft.trim() || draft.length > 20000) {
+    return null;
+  }
+  const normalized = draft.normalize("NFKC");
+  if (privateShape.test(normalized) || extraPrivateShapes.some(pattern => pattern.test(normalized))) return null;
+  return { text: draft, cloud_consent: true };
+}
