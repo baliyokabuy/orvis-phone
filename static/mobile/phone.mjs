@@ -4,7 +4,9 @@ import { pairPhone, queueDraft, queueTargetAction, readCachedSnapshot, readDraft
 const get = id => document.getElementById(id);
 const status = (id, value) => { get(id).textContent = value; };
 const RECEIPT_POLL_MS = 300;
-const FAST_RECEIPT_WINDOW_MS = 2000;
+// The PC's pass after the relay's wake takes about 0.5–2 s, so the fast checks must outlast it: with 2 s, the phone
+// fell back to the 3 s retry and showed the receipt ~5.6 s after sending (2026-12-04, c30z25).
+const FAST_RECEIPT_WINDOW_MS = 10000;
 const CONNECTION_RETRY_MS = 3000;
 const SNAPSHOT_POLL_MS = 15000;
 const PC_STALE_MS = 60000;
