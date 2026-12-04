@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#080f1d">
   <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self' https://vnvccxknjkucttzmsfrm.supabase.co; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'">
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="apple-touch-icon" href="../../icons/orvis-180.png">
   <link rel="stylesheet" href="phone.css">
@@ -16,16 +17,11 @@
     <header><img src="../../icons/orvis-64.png" alt=""><h1>O.R.V.I.S.</h1></header>
     <p id="connection" class="connection" role="status">接続を確認しています</p>
     <div class="brand" aria-hidden="true"><img src="../../icons/orvis-512.png" alt=""></div>
-    <section class="card" aria-labelledby="work-title">
-      <h2 id="work-title">仕事の状況</h2>
-      <p id="pc-status" role="status">PCの状況を待っています。</p>
-      <p id="last-sync">最終同期時刻　―</p>
-      <ul id="jobs"></ul>
-      <section id="phone-requests" aria-labelledby="phone-requests-title" hidden>
-        <h2 id="phone-requests-title">この端末からの依頼</h2>
-        <ul id="phone-request-jobs"></ul>
-      </section>
-      <button id="sync" type="button">同期する</button>
+    <p id="pc-status" class="pc-status" role="status">PCの状況を待っています。</p>
+    <ul id="ai-status" class="ai-status" aria-label="各AIの仕事の状況" hidden></ul>
+    <section class="notices" aria-label="仕事のお知らせ" hidden id="notices">
+      <a class="card notice" href="#work" id="owner-notice" hidden><strong>あなたの番</strong><span id="owner-count"></span></a>
+      <a class="card notice" href="#work" id="finish-notice" hidden><strong>終わりました</strong><span id="finish-count"></span></a>
     </section>
     <form id="request" class="card">
       <label for="draft">依頼</label>
@@ -36,6 +32,16 @@
       <output id="receipt-timing" hidden></output>
       <button type="submit">依頼を送る</button>
     </form>
+    <details class="card" id="work">
+      <summary>全体の進み具合</summary>
+      <ul id="jobs"></ul>
+      <section id="phone-requests" aria-labelledby="phone-requests-title" hidden>
+        <h2 id="phone-requests-title">この端末からの依頼</h2>
+        <ul id="phone-request-jobs" class="phone-requests"></ul>
+      </section>
+      <p id="last-sync" hidden></p>
+      <button id="sync" type="button">同期する</button>
+    </details>
     <details class="card" id="stop-panel">
       <summary>作業の停止を依頼</summary>
       <form id="stop-request">
@@ -49,10 +55,9 @@
     <details class="card" id="setup">
       <summary>端末の登録</summary>
       <form id="pair">
-        <label for="relay">中継のアドレス</label>
-        <input id="relay" type="url" inputmode="url" autocomplete="off" required>
         <label for="pair-code">PCの登録番号</label>
         <input id="pair-code" type="text" inputmode="url" autocomplete="off" maxlength="32" required>
+        <input id="relay" type="hidden">
         <button type="submit">登録する</button>
       </form>
     </details>

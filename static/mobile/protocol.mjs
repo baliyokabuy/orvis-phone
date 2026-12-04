@@ -1,7 +1,27 @@
 const text = new TextEncoder();
 const algorithm = { name: "ECDSA", namedCurve: "P-256" };
 const signatureAlgorithm = { name: "ECDSA", hash: "SHA-256" };
+export const PHONE_PAGE = "https://baliyokabuy.github.io/orvis-phone/static/mobile/index.html";
+export const PHONE_RELAY = "https://vnvccxknjkucttzmsfrm.supabase.co/functions/v1/orvis";
 const privateShape = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|(?<![A-Za-z0-9_-])(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{20,}|AIza[A-Za-z0-9_-]{25,}|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)|-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:https?:\/\/|[a-z]:[\\/])|(?<![A-Za-z0-9_-])pass(?:word)?\s*[:=：]\s*\S|CORE\.md|AGENTS\.md|Vault[/\\]|O\.R\.V\.I\.S\.-[a-z0-9-]+/i;
+
+export function phoneRelayEndpoint(address) {
+  if (address !== PHONE_RELAY && address !== PHONE_RELAY + "/") {
+    throw new Error("登録用の中継アドレスを確認してください。");
+  }
+  return PHONE_RELAY;
+}
+
+export function readPhonePairingFragment(fragment) {
+  if (!fragment || fragment === "#") return null;
+  const entries = new URLSearchParams(fragment.startsWith("#") ? fragment.slice(1) : fragment);
+  const code = entries.get("pair");
+  if (!/^[A-Za-z0-9_-]{32}$/.test(code ?? "") || [...entries].length !== 2 || !entries.has("relay")) {
+    throw new Error("登録用QRをWindowsで表示し直してください。");
+  }
+  phoneRelayEndpoint(entries.get("relay"));
+  return code;
+}
 
 function base64url(bytes) {
   const view = new Uint8Array(bytes);

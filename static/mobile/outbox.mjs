@@ -224,6 +224,8 @@ async function firstPending() {
 const secondsNow = () => Math.floor(Date.now() / 1000);
 
 const snapshotCounts = ["queued", "running", "waiting_owner", "finished"];
+const aiCountFields = ["queued", "running", "waiting_owner"];
+const phoneAis = ["claude", "codex", "antigravity", "grok", "muse"];
 const phoneJobStates = ["queued", "submitting", "accepted", "running", "waiting_owner", "stop_requested",
   "stopped", "done", "failed", "unknown", "held"];
 
@@ -259,6 +261,15 @@ export async function syncSnapshot(relay) {
     throw new Error("PCの状況を確認できません。");
   }
   const next = Object.fromEntries(["checked_at", ...snapshotCounts].map(key => [key, reply[key]]));
+  if (reply.ai_counts && typeof reply.ai_counts === "object") {
+    next.ai_counts = {};
+    for (const ai of phoneAis) {
+      const counts = reply.ai_counts[ai];
+      if (counts && aiCountFields.every(key => Number.isSafeInteger(counts[key]) && counts[key] >= 0)) {
+        next.ai_counts[ai] = Object.fromEntries(aiCountFields.map(key => [key, counts[key]]));
+      }
+    }
+  }
   if (reply.job_statuses !== undefined) {
     if (typeof reply.job_checked_at !== "string" || !Number.isFinite(Date.parse(reply.job_checked_at))
         || !Array.isArray(reply.job_statuses) || reply.job_statuses.length > 10
@@ -267,7 +278,8 @@ export async function syncSnapshot(relay) {
       throw new Error("この端末の依頼の状況を確認できません。");
     }
     next.job_checked_at = reply.job_checked_at;
-    next.job_statuses = reply.job_statuses.map(({ counter, state }) => ({ counter, state }));
+    next.job_statuses = reply.job_statuses.map(({ counter, state, can_stop }) =>
+      can_stop === true && identity.ticket.scopes.includes("stop") ? { counter, state, can_stop: true } : { counter, state });
   }
   return transaction(["state"], "readwrite", async tx => {
     const store = tx.objectStore("state");

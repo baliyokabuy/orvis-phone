@@ -1,5 +1,6 @@
 import { pairPhone, queueDraft, queueTargetAction, readCachedSnapshot, readDraft, readLastStopReceipt, readPairingEndpoint,
   saveDraft, syncNext, syncSnapshot } from "./outbox.mjs";
+import { PHONE_RELAY, phoneRelayEndpoint, readPhonePairingFragment } from "./protocol.mjs";
 
 const get = id => document.getElementById(id);
 const status = (id, value) => { get(id).textContent = value; };
@@ -40,27 +41,26 @@ const stopLabels = new Map([
 ]);
 
 function relayFor(endpoint) {
-  const url = new URL(endpoint);
-  if (url.protocol !== "https:" || url.username || url.password || url.port || url.search || url.hash
-      || !/^[a-z0-9-]+\.supabase\.co$/.test(url.hostname)
-      || !/^\/functions\/v1\/[a-z0-9-]+\/?$/.test(url.pathname)) {
-    throw new Error("登録用の中継アドレスを確認してください。");
-  }
+  const url = phoneRelayEndpoint(endpoint);
   const send = async (operation, payload, ticket) => {
     const headers = { "Content-Type": "application/json" };
     if (ticket?.token) headers.Authorization = "Bearer " + ticket.token;
-    const request = await fetch(url, {
-      method: "POST", headers, body: JSON.stringify({ operation, ...payload }),
-      credentials: "omit", cache: "no-store", redirect: "error",
-      signal: AbortSignal.timeout(8000),
-    });
-    if (operation === "snapshot" && request.status === 403) return { state: "forbidden" };
-    if (operation === "pair" && request.status === 409) return request.json();
-    if (!request.ok) throw new Error("中継に接続できません。");
-    return request.json();
+    const guard = new AbortController();
+    const timeout = setTimeout(() => guard.abort(), 8000);
+    try {
+      const request = await fetch(url, {
+        method: "POST", headers, body: JSON.stringify({ operation, ...payload }),
+        credentials: "omit", cache: "no-store", redirect: "error", signal: guard.signal,
+      });
+      if (operation === "snapshot" && request.status === 403) return { state: "forbidden" };
+      if (!request.ok && !(operation === "pair" && request.status === 409)) throw new Error("中継に接続できません。");
+      return await request.json();
+    } finally {
+      clearTimeout(timeout);
+    }
   };
   return {
-    endpoint: url.href,
+    endpoint,
     openSession: () => send("session_open", {}),
     refreshSession: refresh => send("session_refresh", { refresh_token: refresh }),
     pair: (claim, session) => send("pair", { claim }, session),
@@ -112,12 +112,19 @@ if (relayAddr) {
 }
 status("connection", relay ? "中継との通信待ち" : "端末を登録すると同期できます");
 
-const code = new URLSearchParams(location.hash.slice(1));
-if (code.has("pair")) {
-  get("setup").open = true;
-  get("pair-code").value = code.get("pair");
-  if (code.has("relay")) get("relay").value = code.get("relay");
+get("relay").value = PHONE_RELAY;
+const pairingFragment = location.hash;
+if (pairingFragment) {
   history.replaceState(null, "", location.pathname + location.search);
+  try {
+    const pairingCode = readPhonePairingFragment(pairingFragment);
+    if (pairingCode) {
+      get("setup").open = true;
+      get("pair-code").value = pairingCode;
+    }
+  } catch (error) {
+    status("connection", error.message);
+  }
 }
 
 async function showPendingPairing() {
@@ -284,19 +291,74 @@ async function refresh() {
 }
 let snapshot = null;
 let snapshotBusy = false;
+let snapshotPending = false;
+let shownRequests = "";
 const workCounts = { queued: "順番待ち", running: "実行中", waiting_owner: "確認待ち", finished: "最近の終了" };
+const aiNames = { claude: "Claude", codex: "Codex", antigravity: "Antigravity", grok: "Grok", muse: "Muse" };
 const jobStateLabels = {
   queued: "PCが受取・順番待ち", submitting: "AIへ渡しています", accepted: "AIが受取・開始待ち",
   running: "AIが実行中", waiting_owner: "確認待ち", stop_requested: "停止を確認中",
   stopped: "停止済み", done: "終了", failed: "失敗", unknown: "結果不明", held: "PCで保留",
 };
 
+function showNotices(value) {
+  get("owner-notice").hidden = !(value?.waiting_owner > 0);
+  get("finish-notice").hidden = !(value?.finished > 0);
+  get("notices").hidden = get("owner-notice").hidden && get("finish-notice").hidden;
+  status("owner-count", value?.waiting_owner > 0 ? `${value.waiting_owner}件の確認待ち` : "");
+  status("finish-count", value?.finished > 0 ? `最近 ${value.finished}件` : "");
+  const chips = [];
+  for (const [key, name] of Object.entries(aiNames)) {
+    const counts = value?.ai_counts?.[key];
+    if (!counts) continue;
+    const item = document.createElement("li");
+    const states = [counts.running && `実行中 ${counts.running}件`, counts.waiting_owner && `確認待ち ${counts.waiting_owner}件`,
+      counts.queued && `順番待ち ${counts.queued}件`].filter(Boolean);
+    item.textContent = `${name} ${states.length ? states.join("・") : "進行中の仕事なし"}`;
+    chips.push(item);
+  }
+  get("ai-status").hidden = chips.length === 0;
+  get("ai-status").replaceChildren(...chips);
+}
+
+function showRequest(job, canAct) {
+  const item = document.createElement("li");
+  const details = document.createElement("details");
+  const title = document.createElement("summary");
+  title.textContent = `依頼 ${job.counter}　${jobStateLabels[job.state]}`;
+  const route = document.createElement("ol");
+  const received = document.createElement("li");
+  received.textContent = "PCが受け取りました";
+  const current = document.createElement("li");
+  current.setAttribute("aria-current", "step");
+  current.textContent = jobStateLabels[job.state];
+  route.append(received, current);
+  details.append(title, route);
+  if (canAct && job.can_stop === true) {
+    const stopButton = document.createElement("button");
+    stopButton.type = "button";
+    stopButton.textContent = "停止を選ぶ";
+    stopButton.addEventListener("click", () => {
+      stopJob.value = `own-${job.counter}`;
+      stopConfirm.checked = false;
+      get("stop-panel").open = true;
+      stopConfirm.focus();
+      status("stop-receipt", `依頼 ${job.counter} の停止を確認してください。`);
+    });
+    details.append(stopButton);
+  }
+  item.append(details);
+  return item;
+}
+
 function showSnapshot(value, state) {
   const checked = value ? new Date(value.checked_at) : null;
   const stale = !checked || Math.abs(Date.now() - checked.getTime()) > PC_STALE_MS;
   const label = state === "offline" ? "クラウド切断。" : state === "forbidden" ? "この端末で仕事の状況は見られません。"
     : stale || state === "absent" ? "PC 復帰待ち。" : "PCと接続済み。";
+  get("pc-status").dataset.state = state === "offline" ? "offline" : stale ? "waiting" : "connected";
   status("pc-status", checked ? label + " PCの最終確認 " + checked.toLocaleString("ja-JP") : label);
+  showNotices(value);
   get("jobs").replaceChildren(...(value ? Object.entries(workCounts).map(([key, title]) => {
     const item = document.createElement("li");
     item.textContent = title + " " + value[key] + "件";
@@ -304,15 +366,27 @@ function showSnapshot(value, state) {
   }) : []));
   const requests = value?.job_statuses || [];
   get("phone-requests").hidden = requests.length === 0;
+  const jobsFresh = value?.job_checked_at && Math.abs(Date.now() - Date.parse(value.job_checked_at)) <= PC_STALE_MS;
+  const canAct = Boolean(jobsFresh && state === "snapshot");
+  const key = JSON.stringify([requests, canAct]);
+  if (key === shownRequests) return;
+  shownRequests = key;
+  const openRequests = new Set(Array.from(get("phone-request-jobs").querySelectorAll("details[open]"), node => node.dataset.counter));
   get("phone-request-jobs").replaceChildren(...requests.map(job => {
-    const item = document.createElement("li");
-    item.textContent = `依頼 ${job.counter}　${jobStateLabels[job.state]}`;
+    const item = showRequest(job, canAct);
+    const details = item.firstChild;
+    details.dataset.counter = String(job.counter);
+    details.open = openRequests.has(details.dataset.counter);
     return item;
   }));
 }
 
 async function requestSnapshot() {
-  if (!relay || document.hidden || snapshotBusy) return;
+  if (!relay || document.hidden) return;
+  if (snapshotBusy) {
+    snapshotPending = true;
+    return;
+  }
   snapshotBusy = true;
   const currentRelay = relay;
   try {
@@ -321,10 +395,15 @@ async function requestSnapshot() {
     if (result.state === "snapshot") snapshot = result.value;
     if (result.state === "forbidden") snapshot = null;
     showSnapshot(snapshot, result.state);
+    if (result.state === "snapshot") get("last-sync").hidden = true;
   } catch {
     if (relay === currentRelay) showSnapshot(snapshot, "offline");
   } finally {
     snapshotBusy = false;
+    if (snapshotPending) {
+      snapshotPending = false;
+      requestSnapshot();
+    }
   }
 }
 
@@ -334,6 +413,9 @@ function synchronize() {
 }
 
 get("sync").addEventListener("click", synchronize);
+for (const id of ["owner-notice", "finish-notice"]) {
+  get(id).addEventListener("click", () => { get("work").open = true; });
+}
 window.addEventListener("online", synchronize);
 window.addEventListener("offline", () => timingStarts.clear());
 document.addEventListener("visibilitychange", () => {
