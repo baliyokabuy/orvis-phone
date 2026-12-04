@@ -42,15 +42,14 @@
       <p id="last-sync" hidden></p>
       <button id="sync" type="button">同期する</button>
     </details>
-    <details class="card" id="stop-panel">
+    <details class="card" id="stop-panel" hidden>
       <summary>作業の停止を依頼</summary>
-      <form id="stop-request">
-        <label for="stop-job">PCに表示された作業ID</label>
-        <input id="stop-job" type="text" maxlength="120" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+      <form id="stop-request" hidden>
+        <p id="stop-job"></p>
         <label class="check"><input id="stop-confirm" type="checkbox" required>この作業の停止をPCに頼む</label>
-        <p id="stop-receipt" role="status"></p>
         <button type="submit">停止を頼む</button>
       </form>
+      <p id="stop-receipt" role="status"></p>
     </details>
     <details class="card" id="setup">
       <summary>端末の登録</summary>

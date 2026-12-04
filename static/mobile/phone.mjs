@@ -37,7 +37,7 @@ const stopLabels = new Map([
   ["pc_received", "PCが停止依頼を受け取りました。停止済みかはPCで確認してください。"],
   ["offline", "通信が切れました。停止依頼は端末に保存されています。"],
   ["expired", "停止依頼の期限が切れました。PCで受取を確認してください。"],
-  ["rejected", "停止依頼が拒否されました。PCで作業IDと状態を確認してください。"],
+  ["rejected", "停止依頼は受け付けられませんでした。最新の進み具合を確認してください。"],
 ]);
 
 function relayFor(endpoint) {
@@ -76,9 +76,12 @@ function relayFor(endpoint) {
 
 function receipt(value) {
   if (value.action === "stop") {
-    get("stop-panel").open = true;
+    const panel = get("stop-panel");
+    panel.hidden = false;
+    panel.open = true;
     const message = stopLabels.get(value.state) || "停止依頼の受取を確認しています。";
-    status("stop-receipt", `${message}（${value.target}）`);
+    const owned = /^own-([1-9]\d*)$/.exec(value.target);
+    status("stop-receipt", owned ? `依頼 ${owned[1]}。${message}` : message);
     return;
   }
   status("receipt", labels.get(value.state) || "通信結果を確認しています。");
@@ -210,18 +213,26 @@ get("request").addEventListener("submit", async event => {
   }
 });
 
-const stopJob = get("stop-job");
+const stopPanel = get("stop-panel");
+const stopForm = get("stop-request");
 const stopConfirm = get("stop-confirm");
+let stopCounter = null;
 let stopping = false;
-stopJob.addEventListener("input", () => { stopConfirm.checked = false; });
-get("stop-request").addEventListener("submit", async event => {
+
+function clearStopSelection() {
+  stopCounter = null;
+  stopConfirm.checked = false;
+  stopForm.hidden = true;
+}
+
+stopForm.addEventListener("submit", async event => {
   event.preventDefault();
-  if (stopping || !stopConfirm.checked) return;
+  if (stopping || stopCounter === null || !stopConfirm.checked) return;
   if (!relay) {
     status("stop-receipt", "端末を登録すると停止を頼めます。");
     return;
   }
-  const target = stopJob.value.trim();
+  const target = `own-${stopCounter}`;
   const button = event.submitter;
   stopping = true;
   if (button) button.disabled = true;
@@ -229,8 +240,7 @@ get("stop-request").addEventListener("submit", async event => {
     // O.R.V.I.S. never resends an AI job under the same ID; the PC validates the target and attempt again.
     const result = await queueTargetAction("stop", target, 1);
     receipt({ ...result, action: "stop", target });
-    stopJob.value = "";
-    stopConfirm.checked = false;
+    clearStopSelection();
     requestSync();
   } catch (error) {
     status("stop-receipt", error.message);
@@ -268,7 +278,7 @@ async function refresh() {
     const result = await syncNext(currentRelay);
     if (relay !== currentRelay || result.state === "idle") return;
     receipt(result);
-    status("connection", result.state === "offline" ? "クラウド切断" : "中継との通信中");
+    status("connection", result.state === "offline" || !navigator.onLine ? "クラウド切断" : "中継と接続済み");
     if (result.state === "pc_received" || (result.state === "rejected" && result.settled === true)) {
       status("last-sync", "最終同期時刻　" + new Date().toLocaleTimeString("ja-JP"));
       delay = 0;
@@ -301,9 +311,9 @@ const jobStateLabels = {
   stopped: "停止済み", done: "終了", failed: "失敗", unknown: "結果不明", held: "PCで保留",
 };
 
-function showNotices(value) {
-  get("owner-notice").hidden = !(value?.waiting_owner > 0);
-  get("finish-notice").hidden = !(value?.finished > 0);
+function showNotices(value, connected) {
+  get("owner-notice").hidden = !connected || !(value?.waiting_owner > 0);
+  get("finish-notice").hidden = !connected || !(value?.finished > 0);
   get("notices").hidden = get("owner-notice").hidden && get("finish-notice").hidden;
   status("owner-count", value?.waiting_owner > 0 ? `${value.waiting_owner}件の確認待ち` : "");
   status("finish-count", value?.finished > 0 ? `最近 ${value.finished}件` : "");
@@ -339,11 +349,14 @@ function showRequest(job, canAct) {
     stopButton.type = "button";
     stopButton.textContent = "停止を選ぶ";
     stopButton.addEventListener("click", () => {
-      stopJob.value = `own-${job.counter}`;
+      stopCounter = job.counter;
       stopConfirm.checked = false;
-      get("stop-panel").open = true;
+      stopPanel.hidden = false;
+      stopPanel.open = true;
+      stopForm.hidden = false;
+      status("stop-job", `依頼 ${job.counter}`);
       stopConfirm.focus();
-      status("stop-receipt", `依頼 ${job.counter} の停止を確認してください。`);
+      status("stop-receipt", "停止を確認してください。");
     });
     details.append(stopButton);
   }
@@ -353,12 +366,12 @@ function showRequest(job, canAct) {
 
 function showSnapshot(value, state) {
   const checked = value ? new Date(value.checked_at) : null;
-  const stale = !checked || Math.abs(Date.now() - checked.getTime()) > PC_STALE_MS;
+  const connected = state === "snapshot" && checked && Math.abs(Date.now() - checked.getTime()) <= PC_STALE_MS;
   const label = state === "offline" ? "クラウド切断。" : state === "forbidden" ? "この端末で仕事の状況は見られません。"
-    : stale || state === "absent" ? "PC 復帰待ち。" : "PCと接続済み。";
-  get("pc-status").dataset.state = state === "offline" ? "offline" : stale ? "waiting" : "connected";
+    : connected ? "PCと接続済み。" : state === "cached" ? "最新の状況を確認中。" : "PC 復帰待ち。";
+  get("pc-status").dataset.state = state === "offline" ? "offline" : connected ? "connected" : "waiting";
   status("pc-status", checked ? label + " PCの最終確認 " + checked.toLocaleString("ja-JP") : label);
-  showNotices(value);
+  showNotices(value, connected);
   get("jobs").replaceChildren(...(value ? Object.entries(workCounts).map(([key, title]) => {
     const item = document.createElement("li");
     item.textContent = title + " " + value[key] + "件";
@@ -367,7 +380,11 @@ function showSnapshot(value, state) {
   const requests = value?.job_statuses || [];
   get("phone-requests").hidden = requests.length === 0;
   const jobsFresh = value?.job_checked_at && Math.abs(Date.now() - Date.parse(value.job_checked_at)) <= PC_STALE_MS;
-  const canAct = Boolean(jobsFresh && state === "snapshot");
+  const canAct = Boolean(jobsFresh && connected);
+  if (stopCounter !== null && (!canAct || !requests.some(job => job.counter === stopCounter && job.can_stop === true))) {
+    clearStopSelection();
+    status("stop-receipt", "停止できる状態を確認できません。最新の進み具合を確認してください。");
+  }
   const key = JSON.stringify([requests, canAct]);
   if (key === shownRequests) return;
   shownRequests = key;
@@ -382,7 +399,7 @@ function showSnapshot(value, state) {
 }
 
 async function requestSnapshot() {
-  if (!relay || document.hidden) return;
+  if (!relay || document.hidden || !navigator.onLine) return;
   if (snapshotBusy) {
     snapshotPending = true;
     return;
@@ -394,10 +411,17 @@ async function requestSnapshot() {
     if (relay !== currentRelay || result.state === "changed") return;
     if (result.state === "snapshot") snapshot = result.value;
     if (result.state === "forbidden") snapshot = null;
-    showSnapshot(snapshot, result.state);
+    if (navigator.onLine && (result.state === "snapshot" || result.state === "absent")
+        && !get("connection").textContent.startsWith("端末を登録しました")) {
+      status("connection", "中継と接続済み");
+    }
+    showSnapshot(snapshot, navigator.onLine ? result.state : "offline");
     if (result.state === "snapshot") get("last-sync").hidden = true;
   } catch {
-    if (relay === currentRelay) showSnapshot(snapshot, "offline");
+    if (relay === currentRelay) {
+      status("connection", "クラウド切断");
+      showSnapshot(snapshot, "offline");
+    }
   } finally {
     snapshotBusy = false;
     if (snapshotPending) {
@@ -417,7 +441,13 @@ for (const id of ["owner-notice", "finish-notice"]) {
   get(id).addEventListener("click", () => { get("work").open = true; });
 }
 window.addEventListener("online", synchronize);
-window.addEventListener("offline", () => timingStarts.clear());
+window.addEventListener("offline", () => {
+  timingStarts.clear();
+  if (relay) {
+    status("connection", "クラウド切断");
+    showSnapshot(snapshot, "offline");
+  }
+});
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) timingStarts.clear();
   synchronize();
@@ -427,9 +457,9 @@ async function restoreConnection() {
   const { registered } = await readPairingEndpoint();
   if (registered) {
     relay = relayFor(registered);
-    status("connection", "中継との通信待ち");
+    status("connection", navigator.onLine ? "中継との通信待ち" : "クラウド切断");
     snapshot = await readCachedSnapshot() || null;
-    if (snapshot) showSnapshot(snapshot);
+    showSnapshot(snapshot, navigator.onLine ? "cached" : "offline");
   } else if (await showPendingPairing()) {
     status("connection", "「登録する」でPCの登録結果を確認できます。");
   }
