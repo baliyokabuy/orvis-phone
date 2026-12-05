@@ -68,6 +68,7 @@ function relayFor(endpoint) {
     readSnapshot: session => send("snapshot", {}, session),
     deviceStatus: (deviceId, session) => send("device_status", { device_id: deviceId }, session),
     publish: (ticket, envelope) => send("publish", { envelope }, ticket),
+    expire: (ticket, envelope) => send("expire", { envelope }, ticket),
     receipt: (ticket, counter) => send("receipt", { counter }, ticket),
     replaceExpired: (ticket, previousSignature, envelope) =>
       send("replace_expired", { previous_signature: previousSignature, envelope }, ticket),
@@ -82,6 +83,14 @@ function receipt(value) {
     const message = stopLabels.get(value.state) || "停止依頼の受取を確認しています。";
     const owned = /^own-([1-9]\d*)$/.exec(value.target);
     status("stop-receipt", owned ? `依頼 ${owned[1]}。${message}` : message);
+    return;
+  }
+  if (value.action === "approve") {
+    const text = value.state === "pc_received" ? "PCが判断を受け取りました。進み具合は依頼の欄で確認できます。"
+      : value.state === "rejected" || value.state === "pc_rejected" ? "PCはこの判断を受け付けませんでした。"
+      : value.state === "offline" ? "接続が切れました。判断は端末に保存されています。" : "PCが判断を受け取るのを待っています。";
+    const match = /^own-([1-9][0-9]{0,15})$/.exec(value.target);
+    if (match) showApprovalReceipt(Number(match[1]), text);
     return;
   }
   status("receipt", labels.get(value.state) || "通信結果を確認しています。");
@@ -160,6 +169,8 @@ get("pair").addEventListener("submit", async event => {
     get("setup").open = false;
     if (result.replaced) {
       timingStarts.clear();
+      approvalChoices.clear();
+      approvalReceipts.clear();
       snapshot = null;
       showSnapshot(null);
     }
@@ -281,6 +292,7 @@ async function refresh() {
     status("connection", result.state === "offline" || !navigator.onLine ? "クラウド切断" : "中継と接続済み");
     if (result.state === "pc_received" || (result.state === "rejected" && result.settled === true)) {
       status("last-sync", "最終同期時刻　" + new Date().toLocaleTimeString("ja-JP"));
+      if (result.action === "approve") requestSnapshot();
       delay = 0;
     } else if (result.state === "cloud_saved" || result.state === "waiting") {
       delay = Date.now() < fastReceiptUntil ? RECEIPT_POLL_MS : CONNECTION_RETRY_MS;
@@ -316,12 +328,67 @@ const routePosition = {
   stopped: 4, done: 4, failed: 4, unknown: 2, held: 1,
 };
 const reachedBefore = { submitting: 1, accepted: 1, running: 2, waiting_owner: 2, done: 3 };
+const approvalChoices = new Set();
+const approvalReceipts = new Map();
+
+function showApprovalReceipt(counter, text) {
+  approvalReceipts.set(counter, text);
+  const message = get("phone-request-jobs").querySelector(`details[data-counter="${counter}"] .approval-receipt`);
+  if (message) message.textContent = text;
+}
+
+function approvalControls(job) {
+  const group = document.createElement("div");
+  group.className = "approval-actions";
+  const chooser = document.createElement("select");
+  chooser.setAttribute("aria-label", "この依頼を送るAI");
+  chooser.append(new Option("送るAIを選ぶ", "", true, true));
+  for (const ai of job.approval.ais) chooser.append(new Option(aiNames[ai], ai));
+
+  const allow = document.createElement("button");
+  allow.type = "button";
+  allow.textContent = "枠を確かめて送る";
+  allow.disabled = true;
+  chooser.addEventListener("change", () => { allow.disabled = !chooser.value; });
+
+  const decline = document.createElement("button");
+  decline.type = "button";
+  decline.textContent = "依頼を見送る";
+  const key = `${job.counter}:${job.approval.attempt}`;
+  const send = async (decision, ai) => {
+    if (!relay || !navigator.onLine || approvalChoices.has(key)) return;
+    approvalChoices.add(key);
+    chooser.disabled = allow.disabled = decline.disabled = true;
+    const target = `own-${job.counter}`;
+    try {
+      const result = await queueTargetAction("approve", target, job.approval.attempt, decision, ai);
+      receipt({ ...result, action: "approve", target });
+      group.remove();
+      requestSync();
+    } catch (error) {
+      approvalChoices.delete(key);
+      chooser.disabled = decline.disabled = false;
+      allow.disabled = !chooser.value;
+      showApprovalReceipt(job.counter, error.message);
+    }
+  };
+  allow.addEventListener("click", () => send("allow_once", chooser.value));
+  decline.addEventListener("click", () => send("deny"));
+  group.append(chooser, allow, decline);
+  return group;
+}
+
+function pendingDecisionCount(value) {
+  const phoneApprovals = (value?.job_statuses || []).filter(job => job.approval).length;
+  return (value?.waiting_owner || 0) + phoneApprovals;
+}
 
 function showNotices(value, connected) {
-  get("owner-notice").hidden = !connected || !(value?.waiting_owner > 0);
+  const needsDecision = pendingDecisionCount(value);
+  get("owner-notice").hidden = !connected || !needsDecision;
   get("finish-notice").hidden = !connected || !(value?.finished > 0);
   get("notices").hidden = get("owner-notice").hidden && get("finish-notice").hidden;
-  status("owner-count", value?.waiting_owner > 0 ? `${value.waiting_owner}件の確認待ち` : "");
+  status("owner-count", needsDecision ? `${needsDecision}件の確認待ち` : "");
   status("finish-count", value?.finished > 0 ? `最近 ${value.finished}件` : "");
   const chips = [];
   for (const [key, name] of Object.entries(aiNames)) {
@@ -348,11 +415,12 @@ function showRequest(job, canAct) {
   title.append(closedState);
   const route = document.createElement("ol");
   route.setAttribute("aria-label", "作業マップ");
-  const position = routePosition[job.state];
-  const reached = reachedBefore[job.state] ?? 0;
+  const position = job.approval ? 1 : routePosition[job.state];
+  const reached = job.approval ? 0 : (reachedBefore[job.state] ?? 0);
   for (const [index, label] of routeStages.entries()) {
     const step = document.createElement("li");
     step.textContent = label;
+    if (index === 1 && job.ais?.length) step.append(`　${job.ais.map(ai => aiNames[ai]).join("・")}`);
     if (index === position) {
       step.setAttribute("aria-current", "step");
       const observed = document.createElement("span");
@@ -364,6 +432,16 @@ function showRequest(job, canAct) {
     route.append(step);
   }
   details.append(title, route);
+  if (canAct && job.approval && !approvalChoices.has(`${job.counter}:${job.approval.attempt}`)) {
+    details.append(approvalControls(job));
+  }
+  if (job.approval || approvalReceipts.has(job.counter)) {
+    const message = document.createElement("p");
+    message.className = "approval-receipt";
+    message.setAttribute("role", "status");
+    message.textContent = approvalReceipts.get(job.counter) || "";
+    details.append(message);
+  }
   if (canAct && job.can_stop === true) {
     const stopButton = document.createElement("button");
     stopButton.type = "button";
@@ -394,10 +472,15 @@ function showSnapshot(value, state) {
   showNotices(value, connected);
   get("jobs").replaceChildren(...(value ? Object.entries(workCounts).map(([key, title]) => {
     const item = document.createElement("li");
-    item.textContent = title + " " + value[key] + "件";
+    const count = key === "waiting_owner" ? pendingDecisionCount(value) : value[key];
+    item.textContent = title + " " + count + "件";
     return item;
   }) : []));
   const requests = value?.job_statuses || [];
+  const visibleCounters = new Set(requests.map(job => job.counter));
+  for (const counter of approvalReceipts.keys()) {
+    if (!visibleCounters.has(counter)) approvalReceipts.delete(counter);
+  }
   get("phone-requests").hidden = requests.length === 0;
   const jobsFresh = value?.job_checked_at && Math.abs(Date.now() - Date.parse(value.job_checked_at)) <= PC_STALE_MS;
   const canAct = Boolean(jobsFresh && connected);
@@ -430,7 +513,11 @@ async function requestSnapshot() {
     const result = await syncSnapshot(currentRelay);
     if (relay !== currentRelay || result.state === "changed") return;
     if (result.state === "snapshot") snapshot = result.value;
-    if (result.state === "forbidden") snapshot = null;
+    if (result.state === "forbidden") {
+      approvalChoices.clear();
+      approvalReceipts.clear();
+      snapshot = null;
+    }
     if (navigator.onLine && (result.state === "snapshot" || result.state === "absent")
         && !get("connection").textContent.startsWith("端末を登録しました")) {
       status("connection", "中継と接続済み");

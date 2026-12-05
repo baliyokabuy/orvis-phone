@@ -178,26 +178,42 @@ export async function queueDraft(text, permissions) {
   return queueCommand("submit", body, "", 0);
 }
 
-export async function queueTargetAction(action, target, attempt, decision) {
+export async function queueTargetAction(action, target, attempt, decision, ai) {
   if (!["stop", "approve"].includes(action) || !/^[A-Za-z0-9._-]{1,120}$/.test(target)
-      || !Number.isSafeInteger(attempt) || attempt < 1
-      || (action === "approve" && !["allow_once", "deny"].includes(decision))) {
+      || !Number.isSafeInteger(attempt) || attempt < 1) {
     throw new Error("対象の作業と試行を確認してください。");
   }
-  return queueCommand(action, action === "approve" ? { decision } : {}, target, attempt);
+  if (action === "stop") return queueCommand(action, {}, target, attempt);
+  const kind = /^own-([1-9][0-9]{0,15})$/.exec(target);
+  if (!kind || !Number.isSafeInteger(Number(kind[1]))
+      || (decision === "allow_once" ? !phoneAis.includes(ai) : decision !== "deny" || ai !== undefined)) {
+    throw new Error("この依頼の確認内容が変わりました。最新の状況を確かめてください。");
+  }
+  return queueCommand(action, decision === "allow_once" ? { decision, ai } : { decision }, target, attempt);
 }
 
 async function queueCommand(action, body, target, attempt) {
   return transaction(["state", "outbox"], "readwrite", async tx => {
-    const identity = await requestValue(tx.objectStore("state").get("identity"));
+    const state = tx.objectStore("state");
+    const identity = await requestValue(state.get("identity"));
     if (!identity || !identity.ticket.scopes.includes(action)) throw new Error("この端末に操作の権限がありません。");
     const now = Math.floor(Date.now() / 1000);
     if (identity.ticket.expires_at <= now) throw new Error("端末登録の期限が切れています。");
     const outbox = tx.objectStore("outbox");
-    if (action === "stop") {
-      const pending = (await requestValue(outbox.getAll())).find(item => item.deviceId === identity.deviceId && item.state !== "pc_rejected"
+    if (action === "stop" || action === "approve") {
+      const pending = (await requestValue(outbox.index("device").getAll(identity.deviceId))).find(item =>
+        (action === "approve" || item.state !== "pc_rejected")
         && item.action === action && item.target === target && item.attempt === attempt);
       if (pending) return { id: pending.id, state: pending.state };
+    }
+    if (action === "approve") {
+      const cached = await requestValue(state.get("pc_snapshot"));
+      const offer = cached?.job_statuses?.find(job => job.counter === Number(target.slice(4)))?.approval;
+      const checked = Date.parse(cached?.job_checked_at);
+      if (!offer || !Number.isFinite(checked) || Math.abs(Date.now() - checked) > 60000 || offer.attempt !== attempt
+          || (body.decision === "allow_once" && !offer.ais.includes(body.ai))) {
+        throw new Error("この依頼の最新の確認内容をPCから読み直してください。");
+      }
     }
     const id = await requestValue(outbox.add({
       deviceId: identity.deviceId, action, body, target, attempt, envelope: null,
@@ -231,6 +247,11 @@ const phoneJobStates = ["queued", "submitting", "accepted", "running", "waiting_
 
 function canView(identity) {
   return identity?.ticket?.expires_at > secondsNow() && identity.ticket.scopes.includes("view");
+}
+
+function allowedAis(ais) {
+  return Array.isArray(ais) && ais.length >= 1 && ais.length <= 3 && new Set(ais).size === ais.length
+    && ais.every(ai => phoneAis.includes(ai));
 }
 
 export async function readCachedSnapshot() {
@@ -278,8 +299,17 @@ export async function syncSnapshot(relay) {
       throw new Error("この端末の依頼の状況を確認できません。");
     }
     next.job_checked_at = reply.job_checked_at;
-    next.job_statuses = reply.job_statuses.map(({ counter, state, can_stop }) =>
-      can_stop === true && identity.ticket.scopes.includes("stop") ? { counter, state, can_stop: true } : { counter, state });
+    next.job_statuses = reply.job_statuses.map(({ counter, state, can_stop, ais, approval }) => {
+      const job = { counter, state };
+      if (can_stop === true && identity.ticket.scopes.includes("stop")) job.can_stop = true;
+      if (allowedAis(ais)) job.ais = ais;
+      if (state === "waiting_owner" && ais === undefined && can_stop === undefined
+          && identity.ticket.scopes.includes("approve") && approval && Object.keys(approval).length === 2
+          && allowedAis(approval.ais) && Number.isSafeInteger(approval.attempt) && approval.attempt >= 1) {
+        job.approval = { attempt: approval.attempt, ais: approval.ais };
+      }
+      return job;
+    });
   }
   return transaction(["state"], "readwrite", async tx => {
     const store = tx.objectStore("state");
@@ -354,6 +384,14 @@ async function saveReceipt(item, envelope, receipt, replacement = null) {
       identity.counter = envelope.counter;
       await requestValue(state.put(identity, "identity"));
       await requestValue(state.put(receipt, "last_receipt"));
+      if (item.action === "approve") {
+        const cached = await requestValue(state.get("pc_snapshot"));
+        const confirmed = cached?.job_statuses?.find(job => job.counter === Number(item.target.slice(4)));
+        if (confirmed?.approval?.attempt === item.attempt) {
+          delete confirmed.approval;
+          await requestValue(state.put(cached, "pc_snapshot"));
+        }
+      }
       if (item.action === "stop") {
         await requestValue(state.put({ state: receipt.state, action: item.action, target: item.target }, "last_stop_receipt"));
       }
@@ -430,6 +468,18 @@ async function syncPending(relay, identity, item, now, confirmTargetAction) {
     checkedAt = now();
     if (envelope.expires_at <= checkedAt) {
       if (identity.ticket.expires_at <= checkedAt) return { state: "expired" };
+      if (item.action !== "submit" && relay.expire) {
+        // Preserve the original signature so the PC can settle this counter without running the action.
+        if (existing?.state === "absent") {
+          const expired = await relay.expire(ticket, envelope);
+          if (settledRejection(expired, envelope.counter) || expired?.state === "pc_received") {
+            if (expired.counter !== envelope.counter) return { state: "waiting" };
+            await saveReceipt(item, envelope, expired);
+            return expired;
+          }
+        }
+        return { state: "waiting" };
+      }
       return await renewExpired(relay, item, identity, ticket, envelope, checkedAt, existing, confirmTargetAction);
     }
     if (item.state === "cloud_saved" || existing?.state === "cloud_saved") return { state: "cloud_saved" };

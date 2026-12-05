@@ -15,8 +15,15 @@ h1 { margin: 0; font-size: 1.2rem; letter-spacing: .16em; }
 h2 { margin: 0; font-size: 1.05rem; }
 p { margin: .5rem 0; line-height: 1.5; }
 .connection { color: var(--blue); font-size: .9rem; }
-.brand { display: grid; place-items: center; min-height: 13rem; }
-.brand img { width: min(15rem, 80vw); height: auto; }
+.brand { display: grid; place-items: center; }
+.brand img {
+  width: min(13rem, 78vw);
+  height: min(9.8rem, 59vw);
+  object-fit: cover;
+  object-position: top;
+  -webkit-mask-image: radial-gradient(ellipse 48% 51% at 50% 53%, #000 57%, transparent 99%);
+  mask-image: radial-gradient(ellipse 48% 51% at 50% 53%, #000 57%, transparent 99%);
+}
 .pc-status { margin: 0 0 1rem; text-align: center; color: #a8c7dd; font-size: .9rem; }
 .pc-status[data-state="offline"] { color: #ffacb1; }
 .pc-status[data-state="waiting"] { color: #ffd08c; }
@@ -45,6 +52,10 @@ input[type="checkbox"] { width: 1.15rem; height: 1.15rem; }
 textarea { margin-bottom: .5rem; resize: vertical; }
 button { border: 1px solid #3b6787; border-radius: .65rem; background: #15314d; color: inherit; font: inherit; min-height: 2.75rem; padding: .45rem .9rem; }
 button:disabled { opacity: .55; }
+.approval-actions { display: grid; gap: .5rem; margin: .5rem 0; }
+.approval-actions select { min-height: 2.75rem; padding: .4rem .7rem; border: 1px solid var(--edge); border-radius: .65rem; background: #080f1d; color: inherit; font: inherit; }
+.approval-actions button:last-child { background: transparent; }
+.approval-receipt:empty { display: none; }
 summary { min-height: 2.5rem; }
 #pair { display: grid; gap: .5rem; }
 #jobs { list-style: none; padding: 0; }
