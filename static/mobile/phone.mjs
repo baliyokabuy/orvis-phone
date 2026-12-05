@@ -310,6 +310,12 @@ const jobStateLabels = {
   running: "AIが実行中", waiting_owner: "確認待ち", stop_requested: "停止を確認中",
   stopped: "停止済み", done: "終了", failed: "失敗", unknown: "結果不明", held: "PCで保留",
 };
+const routeStages = ["受付", "割り振り", "AIの受付", "実行", "結果"];
+const routePosition = {
+  queued: 1, submitting: 2, accepted: 2, running: 3, waiting_owner: 3, stop_requested: 4,
+  stopped: 4, done: 4, failed: 4, unknown: 2, held: 1,
+};
+const reachedBefore = { submitting: 1, accepted: 1, running: 2, waiting_owner: 2, done: 3 };
 
 function showNotices(value, connected) {
   get("owner-notice").hidden = !connected || !(value?.waiting_owner > 0);
@@ -335,14 +341,28 @@ function showRequest(job, canAct) {
   const item = document.createElement("li");
   const details = document.createElement("details");
   const title = document.createElement("summary");
-  title.textContent = `依頼 ${job.counter}　${jobStateLabels[job.state]}`;
+  title.append(`依頼 ${job.counter}`);
+  const closedState = document.createElement("span");
+  closedState.className = "closed-state";
+  closedState.textContent = `　${jobStateLabels[job.state]}`;
+  title.append(closedState);
   const route = document.createElement("ol");
-  const received = document.createElement("li");
-  received.textContent = "PCが受け取りました";
-  const current = document.createElement("li");
-  current.setAttribute("aria-current", "step");
-  current.textContent = jobStateLabels[job.state];
-  route.append(received, current);
+  route.setAttribute("aria-label", "作業マップ");
+  const position = routePosition[job.state];
+  const reached = reachedBefore[job.state] ?? 0;
+  for (const [index, label] of routeStages.entries()) {
+    const step = document.createElement("li");
+    step.textContent = label;
+    if (index === position) {
+      step.setAttribute("aria-current", "step");
+      const observed = document.createElement("span");
+      observed.textContent = jobStateLabels[job.state];
+      step.append(observed);
+    } else if (index <= reached) {
+      step.dataset.seen = "true";
+    }
+    route.append(step);
+  }
   details.append(title, route);
   if (canAct && job.can_stop === true) {
     const stopButton = document.createElement("button");
