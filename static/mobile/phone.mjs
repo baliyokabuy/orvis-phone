@@ -88,7 +88,7 @@ function receipt(value) {
   if (value.action === "approve") {
     const text = value.state === "pc_received" ? "PCが判断を受け取りました。進み具合は依頼の欄で確認できます。"
       : value.state === "rejected" && value.settled === true ? "PCはこの判断を受け付けませんでした。最新の確認内容を読み直します。"
-      : value.state === "rejected" ? "判断の受け取りを確認できません。"
+      : value.state === "rejected" ? "判断の受け取りを確認中です。「同期する」で読み直せます。"
       : value.state === "offline" ? "接続が切れました。判断は端末に保存されています。" : "PCが判断を受け取るのを待っています。";
     const match = /^own-([1-9][0-9]{0,15})$/.exec(value.target);
     if (match && Number.isSafeInteger(value.attempt)) {
@@ -304,6 +304,8 @@ async function refresh() {
       delay = 0;
     } else if (result.state === "cloud_saved" || result.state === "waiting") {
       delay = Date.now() < fastReceiptUntil ? RECEIPT_POLL_MS : CONNECTION_RETRY_MS;
+    } else if (result.action === "approve" && result.state === "rejected" && Date.now() < fastReceiptUntil) {
+      delay = CONNECTION_RETRY_MS;
     } else if (result.state === "offline" && navigator.onLine) {
       delay = CONNECTION_RETRY_MS;
     }
