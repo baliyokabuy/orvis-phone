@@ -202,7 +202,7 @@ async function queueCommand(action, body, target, attempt) {
     const outbox = tx.objectStore("outbox");
     if (action === "stop" || action === "approve") {
       const pending = (await requestValue(outbox.index("device").getAll(identity.deviceId))).find(item =>
-        (action === "approve" || item.state !== "pc_rejected")
+        item.state !== "pc_rejected"
         && item.action === action && item.target === target && item.attempt === attempt);
       if (pending) return { id: pending.id, state: pending.state };
     }
@@ -447,7 +447,7 @@ export async function syncNext(relay, { now = secondsNow, confirmTargetAction = 
   const { identity, item } = await firstPending();
   if (!identity || !item || item.deviceId !== identity.deviceId) return { state: "idle" };
   const result = await syncPending(relay, identity, item, now, confirmTargetAction);
-  return { ...result, action: item.action, target: item.target, outboxId: item.id };
+  return { ...result, action: item.action, target: item.target, attempt: item.attempt, outboxId: item.id };
 }
 
 async function syncPending(relay, identity, item, now, confirmTargetAction) {

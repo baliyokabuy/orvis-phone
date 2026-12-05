@@ -34,7 +34,7 @@ const labels = new Map([
 const stopLabels = new Map([
   ["local_queue", "停止依頼を端末に保存しました。"],
   ["cloud_saved", "中継に停止依頼を保存しました。PCの受取を待っています。"],
-  ["pc_received", "PCが停止依頼を受け取りました。停止済みかはPCで確認してください。"],
+  ["pc_received", "PCが停止依頼を受け取りました。停止の結果は「この端末からの依頼」で確認できます。"],
   ["offline", "通信が切れました。停止依頼は端末に保存されています。"],
   ["expired", "停止依頼の期限が切れました。PCで受取を確認してください。"],
   ["rejected", "停止依頼は受け付けられませんでした。最新の進み具合を確認してください。"],
@@ -87,10 +87,18 @@ function receipt(value) {
   }
   if (value.action === "approve") {
     const text = value.state === "pc_received" ? "PCが判断を受け取りました。進み具合は依頼の欄で確認できます。"
-      : value.state === "rejected" || value.state === "pc_rejected" ? "PCはこの判断を受け付けませんでした。"
+      : value.state === "rejected" && value.settled === true ? "PCはこの判断を受け付けませんでした。最新の確認内容を読み直します。"
+      : value.state === "rejected" ? "判断の受け取りを確認できません。"
       : value.state === "offline" ? "接続が切れました。判断は端末に保存されています。" : "PCが判断を受け取るのを待っています。";
     const match = /^own-([1-9][0-9]{0,15})$/.exec(value.target);
-    if (match) showApprovalReceipt(Number(match[1]), text);
+    if (match && Number.isSafeInteger(value.attempt)) {
+      const counter = Number(match[1]);
+      if (value.state === "rejected" && value.settled === true) {
+        approvalChoices.delete(`${counter}:${value.attempt}`);
+        shownRequests = "";
+      }
+      showApprovalReceipt(counter, value.attempt, text);
+    }
     return;
   }
   status("receipt", labels.get(value.state) || "通信結果を確認しています。");
@@ -292,7 +300,7 @@ async function refresh() {
     status("connection", result.state === "offline" || !navigator.onLine ? "クラウド切断" : "中継と接続済み");
     if (result.state === "pc_received" || (result.state === "rejected" && result.settled === true)) {
       status("last-sync", "最終同期時刻　" + new Date().toLocaleTimeString("ja-JP"));
-      if (result.action === "approve") requestSnapshot();
+      if (result.action === "approve" || result.action === "stop") requestSnapshot();
       delay = 0;
     } else if (result.state === "cloud_saved" || result.state === "waiting") {
       delay = Date.now() < fastReceiptUntil ? RECEIPT_POLL_MS : CONNECTION_RETRY_MS;
@@ -331,10 +339,10 @@ const reachedBefore = { submitting: 1, accepted: 1, running: 2, waiting_owner: 2
 const approvalChoices = new Set();
 const approvalReceipts = new Map();
 
-function showApprovalReceipt(counter, text) {
-  approvalReceipts.set(counter, text);
+function showApprovalReceipt(counter, attempt, text) {
+  approvalReceipts.set(counter, { attempt, text });
   const message = get("phone-request-jobs").querySelector(`details[data-counter="${counter}"] .approval-receipt`);
-  if (message) message.textContent = text;
+  if (message && Number(message.dataset.attempt) === attempt) message.textContent = text;
 }
 
 function approvalControls(job) {
@@ -362,14 +370,14 @@ function approvalControls(job) {
     const target = `own-${job.counter}`;
     try {
       const result = await queueTargetAction("approve", target, job.approval.attempt, decision, ai);
-      receipt({ ...result, action: "approve", target });
+      receipt({ ...result, action: "approve", target, attempt: job.approval.attempt });
       group.remove();
       requestSync();
     } catch (error) {
       approvalChoices.delete(key);
       chooser.disabled = decline.disabled = false;
       allow.disabled = !chooser.value;
-      showApprovalReceipt(job.counter, error.message);
+      showApprovalReceipt(job.counter, job.approval.attempt, error.message);
     }
   };
   allow.addEventListener("click", () => send("allow_once", chooser.value));
@@ -435,11 +443,18 @@ function showRequest(job, canAct) {
   if (canAct && job.approval && !approvalChoices.has(`${job.counter}:${job.approval.attempt}`)) {
     details.append(approvalControls(job));
   }
-  if (job.approval || approvalReceipts.has(job.counter)) {
+  if (job.approval) {
     const message = document.createElement("p");
     message.className = "approval-receipt";
     message.setAttribute("role", "status");
-    message.textContent = approvalReceipts.get(job.counter) || "";
+    const attempt = job.approval.attempt;
+    const last = approvalReceipts.get(job.counter);
+    message.dataset.attempt = String(attempt);
+    if (last?.attempt === attempt) {
+      message.textContent = last.text;
+    } else if (attempt > 1) {
+      message.textContent = "前回は今の条件では送れず、保留になりました。条件が変わったら、もう一度選べます。";
+    }
     details.append(message);
   }
   if (canAct && job.can_stop === true) {
