@@ -104,7 +104,7 @@ export function createGuidedReport(dialog, { speak, quiet, statusFor, relatedJob
     const voiced = speak(spoken, finished => {
       if (sequence !== run || !playing || !dialog.open) return;
       clearTimeout(timer);
-      if (finished) timer = setTimeout(advance, 700);
+      if (finished) timer = setTimeout(advance, 0);
       else voiceFailed();
     }, () => {
       if (sequence === run && playing && dialog.open) waitForVoice();

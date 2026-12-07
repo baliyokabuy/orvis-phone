@@ -1,4 +1,4 @@
-const cache = "orvis-phone-shell-v32";
+const cache = "orvis-phone-shell-v33";
 const files = [
   "./index.html", "./phone.css", "./phone.mjs", "./outbox.mjs", "./protocol.mjs", "./attachments.mjs", "./manifest.webmanifest",
   "./review.mjs", "./review-form.mjs", "./phone-report.mjs", "../pc-guided-report.mjs",
