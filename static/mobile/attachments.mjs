@@ -2,7 +2,7 @@ const MAX_FILES = 100;
 const MAX_BYTES = 10 * 1024 * 1024;
 const GROK_BYTES = 12000;
 const CODEX_TEXT_BYTES = 24000;
-const DESTINATIONS = new Set(["claude", "codex", "antigravity", "grok"]);
+const DESTINATIONS = new Set(["claude", "codex", "grok"]);
 const CODEX_IMAGES = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp"]);
 // Keep this suffix list aligned with app/orvis/attachments.py, which validates the contents again on Windows.
 const CODEX_TEXT = new Set((".txt .md .csv .tsv .json .jsonl .xml .yaml .yml .toml .ini .log .rtf "
@@ -44,6 +44,7 @@ export function addPhoneFiles(current, files, directory = false) {
 
 export async function encodePhoneAttachments(entries, destination) {
   if (!entries.length) return [];
+  if (destination === "antigravity") throw new Error("iPhoneからのAntigravityへの送信は安全確認中です。");
   if (!DESTINATIONS.has(destination)) throw new Error("添付を渡すAIを選んでください。");
   const publicText = destination === "grok";
   if (publicText && entries.reduce((size, entry) => size + entry.file.size, 0) > GROK_BYTES) {
