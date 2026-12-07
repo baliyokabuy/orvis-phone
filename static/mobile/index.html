@@ -18,6 +18,7 @@
     <p id="connection" class="connection" role="status">接続を確認しています</p>
     <div class="brand" aria-hidden="true"><img src="../../icons/orvis-512.png" alt=""></div>
     <p id="pc-status" class="pc-status" role="status">PCの状況を待っています。</p>
+    <button id="open-guided-report" type="button" hidden>まとめ報告</button>
     <ul id="ai-status" class="ai-status" aria-label="各AIの仕事の状況" hidden></ul>
     <section class="notices" aria-label="仕事のお知らせ" hidden id="notices">
       <a class="card notice" href="#work" id="owner-notice" hidden><strong>あなたの番</strong><span id="owner-count"></span></a>
@@ -26,8 +27,32 @@
     <form id="request" class="card">
       <label for="draft">依頼</label>
       <textarea id="draft" maxlength="20000" rows="4" placeholder="ここに依頼を書く"></textarea>
+      <details id="attachments" class="attachments">
+        <summary id="attachments-title">添付</summary>
+        <div id="attachment-choices" class="attachment-choices" hidden>
+          <button id="choose-photos" type="button">写真</button>
+          <button id="choose-files" type="button">ファイル</button>
+          <button id="choose-folder" type="button">フォルダ</button>
+        </div>
+        <p id="attachments-help">添付には、Windowsで表示した添付対応の登録用QRが必要です。</p>
+        <input id="attachment-photos" type="file" accept="image/*" multiple hidden>
+        <input id="attachment-files" type="file" multiple hidden>
+        <input id="attachment-folder" type="file" webkitdirectory multiple hidden>
+        <ul id="attachment-list" class="attachment-list" aria-label="選択した添付" hidden></ul>
+        <label id="attachment-destination-field" for="attachment-destination" hidden>渡すAI
+          <select id="attachment-destination">
+            <option value="">選択してください</option>
+            <option value="claude">Claude</option>
+            <option value="codex">Codex</option>
+            <option value="antigravity">Antigravity</option>
+            <option value="grok">Grok</option>
+          </select>
+        </label>
+        <label class="check" id="attachment-public-field" hidden><input id="attachment-public-only" type="checkbox">Grokに渡すファイルは公開済みのUTF-8テキストです</label>
+        <p id="attachment-status" class="attachment-status" role="status"></p>
+      </details>
       <label class="check"><input id="private" type="checkbox">機密として端末に下書きする</label>
-      <label class="check"><input id="consent" type="checkbox">この本文を中継に送ることを許可する</label>
+      <label class="check"><input id="consent" type="checkbox"><span id="consent-copy">この本文を中継に送ることを許可する</span></label>
       <p id="receipt" role="status">入力した文は下書きに残ります。</p>
       <output id="receipt-timing" hidden></output>
       <button type="submit">依頼を送る</button>
@@ -38,6 +63,7 @@
       <section id="phone-requests" aria-labelledby="phone-requests-title" hidden>
         <h2 id="phone-requests-title">この端末からの依頼</h2>
         <ul id="phone-request-jobs" class="phone-requests"></ul>
+        <p id="phone-review-receipt" role="status"></p>
       </section>
       <p id="last-sync" hidden></p>
       <button id="sync" type="button">同期する</button>
@@ -61,5 +87,22 @@
       </form>
     </details>
   </main>
+  <dialog id="guided-report" aria-labelledby="guided-report-name">
+    <header class="guided-report-header">
+      <h2 id="guided-report-name">まとめ報告</h2>
+      <button id="close-guided-report" type="button">閉じる</button>
+    </header>
+    <nav data-report-rail aria-label="報告の項目"></nav>
+    <section aria-labelledby="guided-report-stage">
+      <h3 id="guided-report-stage" data-report-title aria-live="polite"></h3>
+      <div class="guided-report-panel" data-report-panel></div>
+    </section>
+    <p data-report-message role="status" hidden></p>
+    <footer class="guided-report-controls">
+      <button type="button" data-report-previous>前へ</button>
+      <button type="button" data-report-toggle>一時停止</button>
+      <button type="button" data-report-next>次へ</button>
+    </footer>
+  </dialog>
 </body>
 </html>

@@ -1,3 +1,6 @@
+import { isReviewKey } from "./review.mjs";
+import { isPhoneReportKey } from "./phone-report.mjs";
+
 const text = new TextEncoder();
 const algorithm = { name: "ECDSA", namedCurve: "P-256" };
 const signatureAlgorithm = { name: "ECDSA", hash: "SHA-256" };
@@ -16,11 +19,66 @@ export function readPhonePairingFragment(fragment) {
   if (!fragment || fragment === "#") return null;
   const entries = new URLSearchParams(fragment.startsWith("#") ? fragment.slice(1) : fragment);
   const code = entries.get("pair");
-  if (!/^[A-Za-z0-9_-]{32}$/.test(code ?? "") || [...entries].length !== 2 || !entries.has("relay")) {
+  if (!/^[A-Za-z0-9_-]{32}$/.test(code ?? "") || entries.getAll("pair").length !== 1
+      || entries.getAll("relay").length !== 1 || entries.getAll("attachment_key").length > 1
+      || entries.getAll("review_key").length > 1 || entries.getAll("report_key").length > 1
+      || [...entries.keys()].some(key => !["pair", "relay", "attachment_key", "review_key", "report_key"].includes(key))) {
     throw new Error("登録用QRをWindowsで表示し直してください。");
   }
   phoneRelayEndpoint(entries.get("relay"));
+  readPhoneAttachmentKey(fragment);
+  readPhoneReviewKey(fragment);
+  readPhoneReportKey(fragment);
   return code;
+}
+
+export function readPhoneAttachmentKey(fragment) {
+  const key = new URLSearchParams(fragment?.replace(/^#/, "") ?? "").get("attachment_key");
+  if (key !== null && !/^[A-Za-z0-9_-]{392}$/.test(key)) throw new Error("Windowsで添付用のQRを表示し直してください。");
+  return key;
+}
+
+export function readPhoneReviewKey(fragment) {
+  const key = new URLSearchParams(fragment?.replace(/^#/, "") ?? "").get("review_key");
+  if (key !== null && !isReviewKey(key)) {
+    throw new Error("Windowsで確認用のQRを表示し直してください。");
+  }
+  return key;
+}
+
+export function readPhoneReportKey(fragment) {
+  const key = new URLSearchParams(fragment?.replace(/^#/, "") ?? "").get("report_key");
+  if (key !== null && !isPhoneReportKey(key)) throw new Error("Windowsで報告用のQRを表示し直してください。");
+  return key;
+}
+
+export async function sealAttachment(deviceId, identityKey, payload) {
+  if (!/^[a-f0-9]{32}$/.test(deviceId) || !/^[A-Za-z0-9_-]{392}$/.test(identityKey ?? "")) {
+    throw new Error("添付用の端末登録を確認してください。");
+  }
+  const bundle = crypto.randomUUID().replaceAll("-", "");
+  const decode = value => Uint8Array.from(atob(value.replaceAll("-", "+").replaceAll("_", "/")), c => c.charCodeAt(0));
+  const publicKey = await crypto.subtle.importKey("spki", decode(identityKey), {name:"RSA-OAEP",hash:"SHA-256"}, false, ["encrypt"]);
+  if (publicKey.algorithm.modulusLength !== 2048) throw new Error("添付用の登録鍵を読み取れませんでした。");
+  const rawKey = crypto.getRandomValues(new Uint8Array(32));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const bytes = text.encode(JSON.stringify(payload));
+  const max = 15 * 1024 * 1024;
+  if (bytes.byteLength + 285 > max) throw new Error("添付をまとめたサイズが大きすぎます。");
+  let symmetric, wrapped;
+  try {
+    symmetric = await crypto.subtle.importKey("raw", rawKey, "AES-GCM", false, ["encrypt"]);
+    wrapped = new Uint8Array(await crypto.subtle.encrypt({name:"RSA-OAEP"}, publicKey, rawKey));
+  } finally { rawKey.fill(0); }
+  const aad = text.encode("ORVIS-ATTACH/1:" + deviceId + ":" + bundle);
+  const encrypted = new Uint8Array(await crypto.subtle.encrypt({name:"AES-GCM",iv,additionalData:aad}, symmetric, bytes));
+  const sealed = new Uint8Array(269 + encrypted.length);
+  sealed[0] = 1;
+  sealed.set(wrapped, 1);
+  sealed.set(iv, 257);
+  sealed.set(encrypted, 269);
+  const digest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", sealed)), b => b.toString(16).padStart(2,"0")).join("");
+  return { sealed, reference:{ id:bundle, sha256:digest, bytes:sealed.length } };
 }
 
 function base64url(bytes) {

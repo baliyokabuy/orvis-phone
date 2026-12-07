@@ -1,15 +1,163 @@
-import { pairPhone, queueDraft, queueTargetAction, readCachedSnapshot, readDraft, readLastStopReceipt, readPairingEndpoint,
-  saveDraft, syncNext, syncSnapshot } from "./outbox.mjs";
-import { PHONE_RELAY, phoneRelayEndpoint, readPhonePairingFragment } from "./protocol.mjs";
+import { pairPhone, queueDraft, queueReviewDecision, queueTargetAction, readAttachmentSupport, readCachedSnapshot, readDraftVersion,
+  readLastReviewReceipt, readLastStopReceipt, readPairingEndpoint, readPhoneReport, readReviewOffers, saveDraft, syncNext, syncSnapshot } from "./outbox.mjs";
+import { PHONE_RELAY, phoneRelayEndpoint, readPhoneAttachmentKey, readPhonePairingFragment, readPhoneReportKey, readPhoneReviewKey } from "./protocol.mjs";
+import { setupPhoneAttachments } from "./attachments.mjs";
+import { reviewForm } from "./review-form.mjs";
+import { createGuidedReport } from "../pc-guided-report.mjs";
 
 const get = id => document.getElementById(id);
 const status = (id, value) => { get(id).textContent = value; };
+const reportDialog = get("guided-report");
+const reportButton = get("open-guided-report");
+const reportStates = { queued:"受付済み", submitting:"送信中", accepted:"受取済み", running:"進行中", waiting_owner:"あなたの番",
+  stop_requested:"停止を依頼済み", stopped:"停止", failed:"失敗", unknown:"状況を確認中", done:"完了" };
+let phoneReport = null;
+let showReportRequest = null;
+const reportSpeech = window.speechSynthesis;
+const voiceListWaitMs = 1500;
+let cancelVoiceListWait = null;
+let reportSpeechTurn = 0;
+
+function quietReport() {
+  reportSpeechTurn++;
+  cancelVoiceListWait?.();
+  reportSpeech?.cancel();
+}
+
+function reportSpeechParts(text) {
+  const sentences = text.match(/[^。！？!?\n]+[。！？!?]*|[。！？!?]+/gu) || [];
+  const parts = [];
+  for (const sentence of sentences) {
+    const chars = Array.from(sentence.trim());
+    for (let start = 0; start < chars.length;) {
+      let end = Math.min(start + 80, chars.length);
+      if (end < chars.length) {
+        for (let split = end; split > start + 40; split--) {
+          if (/[、，,\s]/u.test(chars[split - 1])) { end = split; break; }
+        }
+      }
+      parts.push(chars.slice(start, end).join(""));
+      start = end;
+    }
+  }
+  return parts;
+}
+
+function speakReport(text, finish, progress) {
+  if (!reportSpeech || typeof window.SpeechSynthesisUtterance !== "function") return false;
+  const parts = reportSpeechParts(text);
+  if (!parts.length) return false;
+  const turn = ++reportSpeechTurn;
+  cancelVoiceListWait?.();
+  let completed = false;
+  const active = () => turn === reportSpeechTurn && !completed;
+  const done = ok => {
+    if (!active()) return;
+    completed = true;
+    finish(ok);
+  };
+  const localJapaneseVoice = () => {
+    const voices = reportSpeech.getVoices().filter(voice => voice.localService && /^ja(?:-|$)/i.test(voice.lang));
+    return voices.find(voice => /kyoko|\u4eac\u5b50/i.test(voice.name))
+      || voices.find(voice => voice.default) || voices[0];
+  };
+  const speakWith = (voice, index = 0) => {
+    if (!active()) return;
+    const speech = new SpeechSynthesisUtterance(parts[index]);
+    speech.voice = voice;
+    speech.lang = voice.lang;
+    speech.rate = 0.98;
+    speech.pitch = 0.88;
+    let ended = false;
+    speech.onstart = speech.onboundary = () => {
+      if (active() && !ended) progress?.();
+    };
+    speech.onend = () => {
+      if (!active() || ended) return;
+      ended = true;
+      if (index + 1 < parts.length) speakWith(voice, index + 1);
+      else done(true);
+    };
+    speech.onerror = () => { if (!ended) done(false); };
+    try { reportSpeech.speak(speech); }
+    catch { done(false); }
+  };
+  const ready = localJapaneseVoice();
+  if (ready) {
+    speakWith(ready);
+    return true;
+  }
+
+  const voiceListChanged = () => {
+    if (!active()) return;
+    const voice = localJapaneseVoice();
+    if (!voice) return;
+    stopWaiting();
+    speakWith(voice);
+  };
+  const stopWaiting = () => {
+    clearTimeout(timer);
+    reportSpeech.removeEventListener("voiceschanged", voiceListChanged);
+    cancelVoiceListWait = null;
+  };
+  const timer = setTimeout(() => {
+    stopWaiting();
+    if (!active()) return;
+    const voice = localJapaneseVoice();
+    if (voice) speakWith(voice);
+    else done(false);
+  }, voiceListWaitMs);
+  cancelVoiceListWait = stopWaiting;
+  reportSpeech.addEventListener("voiceschanged", voiceListChanged);
+  return true;
+}
+const openGuidedReport = createGuidedReport(reportDialog, {
+  speak:speakReport, quiet:quietReport, statusFor:state => reportStates[state],
+  relatedJob:() => null, openJob:() => {},
+});
+reportButton.onclick = () => {
+  if (phoneReport && phoneReport.version >= Math.floor(Date.now()/1000)-180) openGuidedReport(phoneReport.report);
+  else clearPhoneReport();
+};
+get("close-guided-report").onclick = () => reportDialog.close();
+function clearPhoneReport() {
+  const outstanding = showReportRequest;
+  showReportRequest = null;
+  outstanding?.abort();
+  phoneReport = null;
+  reportButton.hidden = true;
+  if (reportDialog.open) reportDialog.close();
+}
+function refreshPhoneReport(currentRelay) {
+  if (pageLeaving || document.hidden || !navigator.onLine || showReportRequest) return;
+  const request = new AbortController();
+  showReportRequest = request;
+  readPhoneReport(currentRelay, request.signal).then(result => {
+    if (showReportRequest !== request || relay !== currentRelay || document.hidden || !navigator.onLine) return;
+    if (!result || (phoneReport && phoneReport.deviceId !== result.deviceId)) {
+      showReportRequest = null;
+      clearPhoneReport();
+    }
+    phoneReport = result;
+    reportButton.hidden = !result;
+  }).catch(() => {
+    if (showReportRequest === request) {
+      showReportRequest = null;
+      clearPhoneReport();
+    }
+  }).finally(() => {
+    if (showReportRequest === request) showReportRequest = null;
+  });
+}
 const RECEIPT_POLL_MS = 300;
 // The PC's pass after the relay's wake takes about 0.5–2 s, so the fast checks must outlast it: with 2 s, the phone
 // fell back to the 3 s retry and showed the receipt ~5.6 s after sending (2026-12-04, c30z25).
 const FAST_RECEIPT_WINDOW_MS = 10000;
 const CONNECTION_RETRY_MS = 3000;
 const SNAPSHOT_POLL_MS = 15000;
+const ACTIVE_SNAPSHOT_POLL_MS = 3000;
+const CATCH_UP_POLL_MS = 1000;
+const CATCH_UP_WINDOW_MS = 10000;
 const PC_STALE_MS = 60000;
 const timingOutput = get("receipt-timing");
 const measureReceiptTime = new URLSearchParams(location.search).get("measure") === "1";
@@ -42,19 +190,49 @@ const stopLabels = new Map([
 
 function relayFor(endpoint) {
   const url = phoneRelayEndpoint(endpoint);
-  const send = async (operation, payload, ticket) => {
+  const send = async (operation, payload, ticket, signal) => {
     const headers = { "Content-Type": "application/json" };
     if (ticket?.token) headers.Authorization = "Bearer " + ticket.token;
     const guard = new AbortController();
-    const timeout = setTimeout(() => guard.abort(), 8000);
+    const abort = () => guard.abort();
+    if (signal?.aborted) abort();
+    else signal?.addEventListener("abort", abort, {once:true});
+    const timeout = setTimeout(abort, 8000);
     try {
       const request = await fetch(url, {
         method: "POST", headers, body: JSON.stringify({ operation, ...payload }),
         credentials: "omit", cache: "no-store", redirect: "error", signal: guard.signal,
       });
-      if (operation === "snapshot" && request.status === 403) return { state: "forbidden" };
-      if (!request.ok && !(operation === "pair" && request.status === 409)) throw new Error("中継に接続できません。");
+      if ((operation === "snapshot" || operation === "report") && request.status === 403) return { state: "forbidden" };
+      if (!request.ok && !(operation === "pair" && request.status === 409)) {
+        throw Object.assign(new Error("中継に接続できません。"), { status: request.status });
+      }
       return await request.json();
+    } finally {
+      clearTimeout(timeout);
+      signal?.removeEventListener("abort", abort);
+    }
+  };
+  const putAttachment = async (deviceId, bundleId, bytes, session) => {
+    if (!/^[0-9a-f]{32}$/.test(deviceId) || !/^[0-9a-f]{32}$/.test(bundleId)) {
+      throw new Error("添付の送信番号を確認できません。");
+    }
+    if (!/^sb_publishable_[A-Za-z0-9_-]+$/.test(session?.publishable ?? "") || !session?.token) {
+      throw new Error("この中継は添付に対応していません。");
+    }
+    const storage = new URL("/storage/v1/object/orvis-phone-attachments/" + deviceId + "/" + bundleId, url);
+    const guard = new AbortController();
+    const timeout = setTimeout(() => guard.abort(), 60000);
+    try {
+      const response = await fetch(storage, {
+        method: "POST", body: bytes, credentials: "omit", cache: "no-store", redirect: "error", signal: guard.signal,
+        headers: { "Content-Type": "application/octet-stream", apikey: session.publishable,
+          Authorization: "Bearer " + session.token, "x-upsert": "false" },
+      });
+      if (response.ok || response.status === 409) return;
+      const body = await response.json().catch(() => null);
+      if ([body?.error, body?.code].some(code => ["Duplicate", "ResourceAlreadyExists", "KeyAlreadyExists"].includes(code))) return;
+      throw new Error("添付を中継に送れませんでした。");
     } finally {
       clearTimeout(timeout);
     }
@@ -65,9 +243,11 @@ function relayFor(endpoint) {
     refreshSession: refresh => send("session_refresh", { refresh_token: refresh }),
     pair: (claim, session) => send("pair", { claim }, session),
     pairingReceipt: (claim, session) => send("pair_receipt", { claim }, session),
-    readSnapshot: session => send("snapshot", {}, session),
+    readSnapshot: (session, signal) => send("snapshot", {}, session, signal),
+    readReport: (session, signal) => send("report", {}, session, signal),
     deviceStatus: (deviceId, session) => send("device_status", { device_id: deviceId }, session),
     publish: (ticket, envelope) => send("publish", { envelope }, ticket),
+    putAttachment,
     expire: (ticket, envelope) => send("expire", { envelope }, ticket),
     receipt: (ticket, counter) => send("receipt", { counter }, ticket),
     replaceExpired: (ticket, previousSignature, envelope) =>
@@ -86,6 +266,18 @@ function receipt(value) {
     return;
   }
   if (value.action === "approve") {
+    if (value.review) {
+      const text = value.state === "pc_received" ? "PCが受け取りました。進み具合は依頼の欄で確認できます。"
+        : value.state === "local_queue" ? "返事を暗号化して端末に保存しました。"
+        : value.state === "cloud_saved" ? "中継に保存しました。PCの受取を待っています。"
+        : value.state === "rejected" && value.settled === true ? "PCはこの返事を受け付けませんでした。最新の確認内容を読み直してください。"
+        : value.state === "expired" ? "確認の期限が切れました。最新の状況をPCで確認してください。"
+        : value.state === "offline" ? "接続が切れました。暗号化した返事は端末に保存されています。"
+        : "PCが返事を受け取ったか確認しています。";
+      const own = /^own-([1-9][0-9]{0,15})$/.exec(value.target);
+      status("phone-review-receipt", own ? `依頼 ${own[1]}。 ${text}` : text);
+      return;
+    }
     const text = value.state === "pc_received" ? "PCが判断を受け取りました。進み具合は依頼の欄で確認できます。"
       : value.state === "rejected" && value.settled === true ? "PCはこの判断を受け付けませんでした。最新の確認内容を読み直します。"
       : value.state === "rejected" ? "判断の受け取りを確認中です。「同期する」で読み直せます。"
@@ -95,13 +287,15 @@ function receipt(value) {
       const counter = Number(match[1]);
       if (value.state === "rejected" && value.settled === true) {
         approvalChoices.delete(`${counter}:${value.attempt}`);
-        shownRequests = "";
+        requestRenderKeys.delete(counter);
       }
       showApprovalReceipt(counter, value.attempt, text);
     }
     return;
   }
-  status("receipt", labels.get(value.state) || "通信結果を確認しています。");
+  status("receipt", value.attachment && value.state === "rejected" && value.settled === true
+    ? "添付つきの依頼を受け付けられませんでした。宛先AIの利用状況と添付形式を確認して、送り直してください。"
+    : labels.get(value.state) || "通信結果を確認しています。");
   recordReceiptTime(value);
 }
 
@@ -133,12 +327,16 @@ if (relayAddr) {
 status("connection", relay ? "中継との通信待ち" : "端末を登録すると同期できます");
 
 get("relay").value = PHONE_RELAY;
-const pairingFragment = location.hash;
-if (pairingFragment) {
+let pairingQr = null;
+function readPairingQr() {
+  const pairingFragment = location.hash;
+  if (!pairingFragment) return;
   history.replaceState(null, "", location.pathname + location.search);
   try {
     const pairingCode = readPhonePairingFragment(pairingFragment);
     if (pairingCode) {
+      pairingQr = { code: pairingCode, attachmentKey: readPhoneAttachmentKey(pairingFragment),
+        reviewKey: readPhoneReviewKey(pairingFragment), reportKey: readPhoneReportKey(pairingFragment) };
       get("setup").open = true;
       get("pair-code").value = pairingCode;
     }
@@ -146,6 +344,7 @@ if (pairingFragment) {
     status("connection", error.message);
   }
 }
+readPairingQr();
 
 async function showPendingPairing() {
   const { pending } = await readPairingEndpoint();
@@ -165,24 +364,33 @@ get("pair").addEventListener("submit", async event => {
   try {
     const endpoint = get("relay").value.trim();
     const next = relayFor(endpoint);
-    const result = await pairPhone(next, get("pair-code").value.trim());
+    const code = get("pair-code").value.trim();
+    const qr = pairingQr?.code === code ? pairingQr : null;
+    const result = await pairPhone(next, code, qr?.attachmentKey, qr?.reviewKey, qr?.reportKey);
+    pairingQr = null;
     if (result.state !== "paired") {
       await showPendingPairing();
       status("connection", result.state === "rejected" ? "登録できませんでした。PCで新しい登録番号を発行してください。"
         : "PCでの登録を待っています。「登録する」で結果を確認できます。");
       return;
     }
+    clearPhoneReport();
     relay = next;
     get("pair-code").value = "";
     get("setup").open = false;
     if (result.replaced) {
+      composer.clear();
       timingStarts.clear();
       approvalChoices.clear();
       approvalReceipts.clear();
+      submittedReviews.clear();
+      status("phone-review-receipt", "");
+      catchUpUntil = 0;
       snapshot = null;
       showSnapshot(null);
     }
     status("connection", result.replaced ? "端末を登録しました。以前の送信待ちは再送しません。" : "端末を登録しました");
+    refreshAttachmentSupport();
     requestSnapshot();
     requestSync();
   } catch (error) {
@@ -194,13 +402,34 @@ get("pair").addEventListener("submit", async event => {
 });
 
 const draft = get("draft");
-readDraft().then(text => { if (!draft.value) draft.value = text || ""; }).catch(() => {});
+const composer = setupPhoneAttachments(get("request"));
+function refreshAttachmentSupport() {
+  readAttachmentSupport().then(value => composer.setAvailable(value)).catch(() => composer.setAvailable(false));
+}
+refreshAttachmentSupport();
+let previouslySavedDraft = null;
+readDraftVersion().then(saved => {
+  previouslySavedDraft = saved;
+  if (!draft.value) draft.value = saved?.text || "";
+}).catch(() => {});
 let saveTimer;
 let submitting = false;
+let savingDraft;
+async function persistDraft(text, options) {
+  const writing = saveDraft(text, options);
+  savingDraft = writing;
+  try {
+    const version = await writing;
+    if (version) previouslySavedDraft = version;
+    return version;
+  } finally {
+    if (savingDraft === writing) savingDraft = null;
+  }
+}
 draft.addEventListener("input", () => {
   get("consent").checked = false;
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => saveDraft(draft.value).catch(() => status("receipt", "下書きを保存できませんでした。")), 250);
+  saveTimer = setTimeout(() => persistDraft(draft.value).catch(() => status("receipt", "下書きを保存できませんでした。")), 250);
 });
 get("request").addEventListener("submit", async event => {
   event.preventDefault();
@@ -211,22 +440,39 @@ get("request").addEventListener("submit", async event => {
   clearTimeout(saveTimer);
   const button = event.submitter;
   if (button) button.disabled = true;
+  const submittedText = draft.value;
+  let expectedDraft = previouslySavedDraft;
+  const attachmentDraft = composer.hasFiles;
+  const controlledFields = attachmentDraft ? [draft, get("consent"), get("private")] : [];
+  for (const field of controlledFields) field.disabled = true;
+  if (attachmentDraft) composer.setBusy(true);
   try {
-    const value = await queueDraft(draft.value, {
+    if (savingDraft) expectedDraft = await savingDraft.catch(() => null) ?? expectedDraft;
+    const attachmentOptions = await composer.requestOptions();
+    const value = await queueDraft(submittedText, {
       consent: get("consent").checked, privateOnPc: get("private").checked,
+      expectedDraft,
+      ...attachmentOptions,
     });
     receipt(value);
+    if (value.state === "local_draft") previouslySavedDraft = value.draftVersion;
+    if (attachmentDraft && value.state === "local_draft") {
+      status("receipt", "本文を端末の下書きに保存しました。添付はこの画面に残っています。");
+    }
     if (value.state === "local_queue") {
       if (startedAt !== null && !document.hidden && navigator.onLine) timingStarts.set(value.id, startedAt);
       get("consent").checked = false;
-      draft.value = "";
-      await saveDraft("");
+      if (attachmentDraft) composer.clear();
+      if (previouslySavedDraft === expectedDraft) previouslySavedDraft = null;
+      if (draft.value === submittedText) draft.value = "";
       requestSync();
     }
   } catch (error) {
-    await saveDraft(draft.value).catch(() => {});
+    if (draft.value === submittedText) await persistDraft(submittedText, {expectedDraft}).catch(() => {});
     status("receipt", error.message);
   } finally {
+    for (const field of controlledFields) field.disabled = false;
+    if (attachmentDraft) composer.setBusy(false);
     if (button) button.disabled = false;
     submitting = false;
   }
@@ -300,7 +546,11 @@ async function refresh() {
     status("connection", result.state === "offline" || !navigator.onLine ? "クラウド切断" : "中継と接続済み");
     if (result.state === "pc_received" || (result.state === "rejected" && result.settled === true)) {
       status("last-sync", "最終同期時刻　" + new Date().toLocaleTimeString("ja-JP"));
-      if (result.action === "approve" || result.action === "stop") requestSnapshot();
+      if (result.state === "pc_received" || result.action === "approve" || result.action === "stop") {
+        // The PC relay can confirm a command before publishing the corresponding job snapshot.
+        catchUpUntil = performance.now() + CATCH_UP_WINDOW_MS;
+        requestSnapshot();
+      }
       delay = 0;
     } else if (result.state === "cloud_saved" || result.state === "waiting") {
       delay = Date.now() < fastReceiptUntil ? RECEIPT_POLL_MS : CONNECTION_RETRY_MS;
@@ -322,9 +572,12 @@ async function refresh() {
   }
 }
 let snapshot = null;
-let snapshotBusy = false;
+let snapshotRequest;
 let snapshotPending = false;
-let shownRequests = "";
+let snapshotTimer;
+let pageLeaving = false;
+let catchUpUntil = 0;
+const requestRenderKeys = new Map();
 const workCounts = { queued: "順番待ち", running: "実行中", waiting_owner: "確認待ち", finished: "最近の終了" };
 const aiNames = { claude: "Claude", codex: "Codex", antigravity: "Antigravity", grok: "Grok", muse: "Muse" };
 const jobStateLabels = {
@@ -340,6 +593,11 @@ const routePosition = {
 const reachedBefore = { submitting: 1, accepted: 1, running: 2, waiting_owner: 2, done: 3 };
 const approvalChoices = new Set();
 const approvalReceipts = new Map();
+const submittedReviews = new Set();
+
+function reviewRequestKey(counter, attempt) {
+  return `${counter}:${attempt}`;
+}
 
 function showApprovalReceipt(counter, attempt, text) {
   approvalReceipts.set(counter, { attempt, text });
@@ -445,6 +703,26 @@ function showRequest(job, canAct) {
   if (canAct && job.approval && !approvalChoices.has(`${job.counter}:${job.approval.attempt}`)) {
     details.append(approvalControls(job));
   }
+  if (canAct && job.review && !submittedReviews.has(reviewRequestKey(job.counter, job.review.attempt))) {
+    async function sendDecision(decision) {
+      if (!relay || !navigator.onLine) {
+        status("phone-review-receipt", "中継に接続してから、最新の確認内容を読み直してください。");
+        return;
+      }
+      try {
+        const result = await queueReviewDecision(job.counter, job.review, decision);
+        submittedReviews.add(reviewRequestKey(job.counter, job.review.attempt));
+        receipt({ ...result, action: "approve", target: `own-${job.counter}`, review: true });
+        form.remove();
+        requestSync();
+      } catch (error) {
+        status("phone-review-receipt", error.message);
+        requestSnapshot();
+      }
+    }
+    const form = reviewForm(job.review.offer, aiNames[job.review.offer.ai], sendDecision);
+    details.append(form);
+  }
   if (job.approval) {
     const message = document.createElement("p");
     message.className = "approval-receipt";
@@ -479,7 +757,7 @@ function showRequest(job, canAct) {
   return item;
 }
 
-function showSnapshot(value, state) {
+function showSnapshot(value, state, reviews = new Map()) {
   const checked = value ? new Date(value.checked_at) : null;
   const connected = state === "snapshot" && checked && Math.abs(Date.now() - checked.getTime()) <= PC_STALE_MS;
   const label = state === "offline" ? "クラウド切断。" : state === "forbidden" ? "この端末で仕事の状況は見られません。"
@@ -493,7 +771,7 @@ function showSnapshot(value, state) {
     item.textContent = title + " " + count + "件";
     return item;
   }) : []));
-  const requests = value?.job_statuses || [];
+  const requests = (value?.job_statuses || []).map(({ review, ...job }) => ({ ...job, review: reviews.get(job.counter) }));
   const visibleCounters = new Set(requests.map(job => job.counter));
   for (const counter of approvalReceipts.keys()) {
     if (!visibleCounters.has(counter)) approvalReceipts.delete(counter);
@@ -505,52 +783,97 @@ function showSnapshot(value, state) {
     clearStopSelection();
     status("stop-receipt", "停止できる状態を確認できません。最新の進み具合を確認してください。");
   }
-  const key = JSON.stringify([requests, canAct]);
-  if (key === shownRequests) return;
-  shownRequests = key;
-  const openRequests = new Set(Array.from(get("phone-request-jobs").querySelectorAll("details[open]"), node => node.dataset.counter));
-  get("phone-request-jobs").replaceChildren(...requests.map(job => {
-    const item = showRequest(job, canAct);
-    const details = item.firstChild;
-    details.dataset.counter = String(job.counter);
-    details.open = openRequests.has(details.dataset.counter);
-    return item;
-  }));
+  const list = get("phone-request-jobs");
+  const previous = new Map();
+  for (const row of [...list.children]) {
+    const counter = Number(row.firstChild.dataset.counter);
+    if (visibleCounters.has(counter)) {
+      previous.set(counter, row);
+    } else {
+      row.remove();
+      requestRenderKeys.delete(counter);
+    }
+  }
+  for (const [index, job] of requests.entries()) {
+    const oldRow = previous.get(job.counter);
+    const reviewSubmitted = job.review && submittedReviews.has(reviewRequestKey(job.counter, job.review.attempt));
+    const key = JSON.stringify([job, canAct, reviewSubmitted]);
+    let row = oldRow;
+    if (!oldRow || requestRenderKeys.get(job.counter) !== key) {
+      row = showRequest(job, canAct);
+      row.firstChild.dataset.counter = String(job.counter);
+      row.firstChild.open = Boolean(oldRow?.firstChild.open);
+      oldRow?.replaceWith(row);
+      requestRenderKeys.set(job.counter, key);
+    }
+    if (list.children[index] !== row) list.insertBefore(row, list.children[index] ?? null);
+  }
+}
+
+function cancelSnapshot() {
+  clearTimeout(snapshotTimer);
+  snapshotPending = false;
+  snapshotRequest?.abort();
 }
 
 async function requestSnapshot() {
-  if (!relay || document.hidden || !navigator.onLine) return;
-  if (snapshotBusy) {
+  clearTimeout(snapshotTimer);
+  if (!relay || pageLeaving || document.hidden || !navigator.onLine) return;
+  if (snapshotRequest) {
     snapshotPending = true;
     return;
   }
-  snapshotBusy = true;
+  snapshotRequest = new AbortController();
+  const {signal} = snapshotRequest;
   const currentRelay = relay;
+  let delay = SNAPSHOT_POLL_MS;
   try {
-    const result = await syncSnapshot(currentRelay);
-    if (relay !== currentRelay || result.state === "changed") return;
+    const result = await syncSnapshot(currentRelay, signal);
+    if (signal.aborted || relay !== currentRelay || result.state === "changed") return;
     if (result.state === "snapshot") snapshot = result.value;
     if (result.state === "forbidden") {
+      clearPhoneReport();
       approvalChoices.clear();
       approvalReceipts.clear();
+      submittedReviews.clear();
+      status("phone-review-receipt", "");
+      catchUpUntil = 0;
       snapshot = null;
     }
     if (navigator.onLine && (result.state === "snapshot" || result.state === "absent")
         && !get("connection").textContent.startsWith("端末を登録しました")) {
       status("connection", "中継と接続済み");
     }
-    showSnapshot(snapshot, navigator.onLine ? result.state : "offline");
-    if (result.state === "snapshot") get("last-sync").hidden = true;
+    const reviews = result.state === "snapshot" && navigator.onLine && !document.hidden
+      && Math.abs(Date.now() - Date.parse(snapshot.job_checked_at)) <= PC_STALE_MS
+      ? await readReviewOffers(snapshot) : new Map();
+    if (signal.aborted || relay !== currentRelay) return;
+    showSnapshot(snapshot, navigator.onLine ? result.state : "offline", document.hidden ? new Map() : reviews);
+    if (result.state === "snapshot") {
+      refreshPhoneReport(currentRelay);
+      get("last-sync").hidden = true;
+      if (performance.now() < catchUpUntil) {
+        delay = CATCH_UP_POLL_MS;
+      } else if (Math.abs(Date.now() - Date.parse(snapshot.checked_at)) <= PC_STALE_MS
+          && (snapshot.queued || snapshot.running || snapshot.job_statuses?.some(job => job.state === "stop_requested" || job.review))) {
+        delay = ACTIVE_SNAPSHOT_POLL_MS;
+      }
+    } else if (result.state === "absent" && performance.now() < catchUpUntil) {
+      delay = CATCH_UP_POLL_MS;
+    }
   } catch {
-    if (relay === currentRelay) {
+    if (!signal.aborted && relay === currentRelay) {
+      clearPhoneReport();
       status("connection", "クラウド切断");
       showSnapshot(snapshot, "offline");
     }
   } finally {
-    snapshotBusy = false;
+    snapshotRequest = null;
     if (snapshotPending) {
       snapshotPending = false;
       requestSnapshot();
+    } else if (relay && !pageLeaving && !document.hidden && navigator.onLine) {
+      snapshotTimer = setTimeout(requestSnapshot, delay);
     }
   }
 }
@@ -565,18 +888,34 @@ for (const id of ["owner-notice", "finish-notice"]) {
   get(id).addEventListener("click", () => { get("work").open = true; });
 }
 window.addEventListener("online", synchronize);
+window.addEventListener("pagehide", () => {
+  pageLeaving = true;
+  cancelSnapshot();
+  clearPhoneReport();
+});
+window.addEventListener("pageshow", event => {
+  if (!event.persisted) return;
+  pageLeaving = false;
+  synchronize();
+});
 window.addEventListener("offline", () => {
+  clearPhoneReport();
   timingStarts.clear();
+  cancelSnapshot();
   if (relay) {
     status("connection", "クラウド切断");
     showSnapshot(snapshot, "offline");
   }
 });
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) timingStarts.clear();
+  if (document.hidden) {
+    cancelSnapshot();
+    clearPhoneReport();
+    timingStarts.clear();
+    if (snapshot?.job_statuses?.some(job => job.review)) showSnapshot(snapshot, "cached");
+  }
   synchronize();
 });
-setInterval(requestSnapshot, SNAPSHOT_POLL_MS);
 async function restoreConnection() {
   const { registered } = await readPairingEndpoint();
   if (registered) {
@@ -589,6 +928,8 @@ async function restoreConnection() {
   }
   const lastStop = await readLastStopReceipt();
   if (lastStop && relay) receipt(lastStop);
+  const lastReview = await readLastReviewReceipt();
+  if (lastReview && relay) receipt(lastReview);
 }
 
 restoreConnection().catch(() => {}).finally(synchronize);
