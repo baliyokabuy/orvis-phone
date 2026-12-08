@@ -1,6 +1,6 @@
-const cache = "orvis-phone-shell-v39";
+const cache = "orvis-phone-shell-v40";
 const files = [
-  "./index.html", "./phone.css", "./phone.mjs", "./outbox.mjs", "./protocol.mjs", "./attachments.mjs", "./manifest.webmanifest",
+  "./index.html", "./phone.css", "./phone-entry.mjs", "./phone.mjs", "./outbox.mjs", "./protocol.mjs", "./attachments.mjs", "./manifest.webmanifest",
   "./review.mjs", "./review-form.mjs", "./phone-report.mjs", "../pc-guided-report.mjs",
   "../../icons/orvis-64.png", "../../icons/orvis-180.png", "../../icons/orvis-512.png",
 ].map(path => new URL(path, self.location).href);
