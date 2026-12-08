@@ -1,4 +1,4 @@
-import { pairPhone, queueDraft, queueReviewDecision, queueTargetAction, readAttachmentSupport, readCachedSnapshot, readDraftVersion,
+import { checkPendingPairing, pairPhone, queueDraft, queueReviewDecision, queueTargetAction, readAttachmentSupport, readCachedSnapshot, readDraftVersion,
   readLastReviewReceipt, readLastStopReceipt, readPairingEndpoint, readPhoneReport, readReviewOffers, saveDraft, syncNext, syncSnapshot } from "./outbox.mjs";
 import { PHONE_RELAY, phoneRelayEndpoint, readPhoneAttachmentKey, readPhonePairingFragment, readPhoneReportKey, readPhoneReviewKey } from "./protocol.mjs";
 import { setupPhoneAttachments } from "./attachments.mjs";
@@ -119,13 +119,17 @@ reportButton.onclick = () => {
   if (phoneReport && phoneReport.version >= Math.floor(Date.now()/1000)-180) openGuidedReport(phoneReport.report);
   else clearPhoneReport();
 };
-get("close-guided-report").onclick = () => reportDialog.close();
+get("close-guided-report").onclick = () => {
+  openGuidedReport.clear();
+  reportDialog.close();
+};
 function clearPhoneReport() {
   const outstanding = showReportRequest;
   showReportRequest = null;
   outstanding?.abort();
   phoneReport = null;
   reportButton.hidden = true;
+  openGuidedReport.clear();
   if (reportDialog.open) reportDialog.close();
 }
 function refreshPhoneReport(currentRelay) {
@@ -242,7 +246,7 @@ function relayFor(endpoint) {
     openSession: () => send("session_open", {}),
     refreshSession: refresh => send("session_refresh", { refresh_token: refresh }),
     pair: (claim, session) => send("pair", { claim }, session),
-    pairingReceipt: (claim, session) => send("pair_receipt", { claim }, session),
+    pairingReceipt: (claim, session, signal) => send("pair_receipt", { claim }, session, signal),
     readSnapshot: (session, signal) => send("snapshot", {}, session, signal),
     readReport: (session, signal) => send("report", {}, session, signal),
     deviceStatus: (deviceId, session) => send("device_status", { device_id: deviceId }, session),
@@ -357,6 +361,42 @@ async function showPendingPairing() {
   return pending;
 }
 
+async function waitForPairingReceipt(next) {
+  const limit = Date.now() + 45000;
+  const wait = new AbortController();
+  const { signal } = wait;
+  const stop = () => wait.abort();
+  const stopWhenHidden = () => { if (document.hidden) stop(); };
+  document.addEventListener("visibilitychange", stopWhenHidden);
+  window.addEventListener("offline", stop);
+  window.addEventListener("pagehide", stop);
+  const expires = setTimeout(stop, 45000);
+  try {
+    for (let delay = 750; !signal.aborted && Date.now() + delay < limit; delay = Math.min(delay * 2, 5000)) {
+      await new Promise(resolve => {
+        const done = () => {
+          clearTimeout(timer);
+          signal.removeEventListener("abort", done);
+          resolve();
+        };
+        const timer = setTimeout(done, delay);
+        signal.addEventListener("abort", done, { once:true });
+      });
+      if (signal.aborted || document.hidden || !navigator.onLine || Date.now() >= limit) break;
+      const result = await checkPendingPairing(next, signal, limit);
+      if (result && result.state !== "pending") return result;
+    }
+  } catch (error) {
+    if (!signal.aborted) throw error;
+  } finally {
+    clearTimeout(expires);
+    document.removeEventListener("visibilitychange", stopWhenHidden);
+    window.removeEventListener("offline", stop);
+    window.removeEventListener("pagehide", stop);
+  }
+  return { state: "pending" };
+}
+
 get("pair").addEventListener("submit", async event => {
   event.preventDefault();
   const button = event.submitter;
@@ -366,8 +406,13 @@ get("pair").addEventListener("submit", async event => {
     const next = relayFor(endpoint);
     const code = get("pair-code").value.trim();
     const qr = pairingQr?.code === code ? pairingQr : null;
-    const result = await pairPhone(next, code, qr?.attachmentKey, qr?.reviewKey, qr?.reportKey);
+    let result = await pairPhone(next, code, qr?.attachmentKey, qr?.reviewKey, qr?.reportKey);
     pairingQr = null;
+    if (result.state === "pending") {
+      await showPendingPairing();
+      status("connection", "PCでの登録を待っています。");
+      result = await waitForPairingReceipt(next);
+    }
     if (result.state !== "paired") {
       await showPendingPairing();
       status("connection", result.state === "rejected" ? "登録できませんでした。PCで新しい登録番号を発行してください。"

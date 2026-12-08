@@ -172,10 +172,26 @@ async function sessionFor(relay, allowOpen = false) {
 
 export async function pairPhone(relay, code, attachmentKey = null, rawReviewKey = null, rawReportKey = null) {
   const pending = await preparePairing(relay, code, attachmentKey, rawReviewKey, rawReportKey);
-  const { claim, privateKey } = pending;
+  const { claim } = pending;
   const session = await sessionFor(relay, true);
   let ticket = await relay.pairingReceipt(claim, session);
   if (ticket?.state === "absent") ticket = await relay.pair(claim, session);
+  return finishPairing(pending, session, ticket);
+}
+
+export async function checkPendingPairing(relay, signal, limit) {
+  const isCurrent = () => !signal.aborted && Date.now() < limit;
+  const pending = await transaction(["state"], "readonly", tx => requestValue(tx.objectStore("state").get("pairing")));
+  if (!isCurrent() || pending?.endpoint !== relay.endpoint) return null;
+  const session = await sessionFor(relay);
+  if (!isCurrent()) return null;
+  const ticket = await relay.pairingReceipt(pending.claim, session, signal);
+  if (!isCurrent()) return null;
+  return finishPairing(pending, session, ticket, isCurrent);
+}
+
+async function finishPairing(pending, session, ticket, isCurrent = () => true) {
+  const { claim, privateKey } = pending;
   const terminal = ["paired", "rejected"].includes(ticket?.state);
   if (!terminal) return { state: "pending" };
   if (ticket.device_id !== claim.device_id || (ticket.state === "paired" && (!Array.isArray(ticket.scopes)
@@ -189,6 +205,7 @@ export async function pairPhone(relay, code, attachmentKey = null, rawReviewKey 
     const active = await requestValue(store.get("identity"));
     if (active?.deviceId === claim.device_id) return { state: "paired", replaced: Boolean(pending.replacing) };
     const current = await requestValue(store.get("pairing"));
+    if (!isCurrent()) return null;
     if (active || current?.claim?.device_id !== claim.device_id) {
       throw new Error("別の画面で端末登録が変わりました。");
     }

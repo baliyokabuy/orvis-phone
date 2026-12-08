@@ -63,7 +63,7 @@ export function createGuidedReport(dialog, { speak, quiet, statusFor, relatedJob
     if (row.job_id && job) {
       const link = element("button", "仕事を開く", "btn");
       link.type = "button";
-      link.onclick = () => { dialog.close(); openJob(row.job_id); };
+      link.onclick = () => { clear(); dialog.close(); openJob(row.job_id); };
       card.append(link);
     }
     list.append(card);
@@ -141,9 +141,27 @@ export function createGuidedReport(dialog, { speak, quiet, statusFor, relatedJob
     if (playing) focus(completed ? 0 : active);
     else { interrupt(); updateButtons(); }
   };
-  dialog.addEventListener("close", () => { playing = false; interrupt(); });
+  function clear() {
+    playing = false;
+    interrupt();
+    stages = [];
+    rows = [];
+    active = 0;
+    completed = false;
+    rail.replaceChildren();
+    panel.replaceChildren();
+    title.textContent = "";
+    if (message) {
+      message.textContent = "";
+      message.hidden = true;
+    }
+    updateButtons();
+  }
 
-  return data => {
+  dialog.addEventListener("cancel", clear);
+  dialog.addEventListener("close", () => { if (!dialog.open) clear(); });
+
+  function open(data) {
     stages = sections.map(section => ({ ...section, rows: data[section.key] })).filter(section => section.rows.length);
     if (stages[0]?.key === "attention") {
       stages[0].rows = [...stages[0].rows].sort((a, b) => attentionOrder.indexOf(a.state) - attentionOrder.indexOf(b.state));
@@ -161,12 +179,15 @@ export function createGuidedReport(dialog, { speak, quiet, statusFor, relatedJob
     }));
     playing = Boolean(stages.length);
     active = 0;
-    dialog.showModal();
+    if (!dialog.open) dialog.showModal();
     if (stages.length) focus(0);
     else {
+      interrupt();
       title.textContent = "仕事の記録はありません";
       panel.replaceChildren();
       updateButtons();
     }
-  };
+  }
+  open.clear = clear;
+  return open;
 }
