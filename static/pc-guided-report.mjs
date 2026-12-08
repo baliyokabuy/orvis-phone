@@ -12,7 +12,7 @@ function element(tag, value, style) {
   return node;
 }
 
-export function createGuidedReport(dialog, { speak, quiet, statusFor, relatedJob, openJob }) {
+export function createGuidedReport(dialog, { speak, prepare, quiet, statusFor, relatedJob, openJob }) {
   const rail = dialog.querySelector("[data-report-rail]");
   const panel = dialog.querySelector("[data-report-panel]");
   const title = dialog.querySelector("[data-report-title]");
@@ -27,10 +27,16 @@ export function createGuidedReport(dialog, { speak, quiet, statusFor, relatedJob
   let completed = false;
   let timer;
   let sequence = 0;
+  let upcoming;
+  let preparedVoice;
 
   function interrupt() {
     sequence++;
     clearTimeout(timer);
+    upcoming?.controller.abort();
+    upcoming = null;
+    preparedVoice?.controller.abort();
+    preparedVoice = null;
     quiet();
   }
 
@@ -69,17 +75,21 @@ export function createGuidedReport(dialog, { speak, quiet, statusFor, relatedJob
     list.append(card);
   }
 
-  function play(section, row, position) {
-    const run = ++sequence;
+  function reading({ section, row, position }) {
     const title = row.title || "無題の仕事";
     const detail = row.point ? `${row.point.trim().replace(/[。！？]+$/, "")}。` : "";
     const count = position === 0 ? `${section.reading}が${section.rows.length}件あります。` : "";
-    const spoken = `${count}${position + 1}件目。 ${row.ai}の「${title}」は${statusFor(row.state)}です。${detail}`;
+    return `${count}${position + 1}件目。 ${row.ai}の「${title}」は${statusFor(row.state)}です。${detail}`;
+  }
+
+  function play(entry) {
+    const run = ++sequence;
+    const spoken = reading(entry);
     const expectedMs = Math.max(4800, Math.min(24000, spoken.length * 160));
     const advance = () => {
       if (sequence !== run || !playing || !dialog.open) return;
       clearTimeout(timer);
-      if (active + 1 < rows.length) focus(active + 1);
+      if (active + 1 < rows.length) focus(active + 1, true);
       else {
         playing = false;
         completed = true;
@@ -106,16 +116,25 @@ export function createGuidedReport(dialog, { speak, quiet, statusFor, relatedJob
       clearTimeout(timer);
       if (finished) timer = setTimeout(advance, 0);
       else voiceFailed();
-    }, () => {
-      if (sequence === run && playing && dialog.open) waitForVoice();
-    });
+    }, finalPart => {
+      if (sequence !== run || !playing || !dialog.open) return;
+      waitForVoice();
+      const next = rows[active + 1];
+      if (prepare && finalPart && next && !upcoming) {
+        const controller = new AbortController();
+        upcoming = { index: active + 1, controller, audio: prepare(reading(next), controller.signal) };
+      }
+    }, preparedVoice?.audio);
     if (!voiced) {
       voiceFailed();
     }
   }
 
-  function focus(index) {
+  function focus(index, automatic = false) {
+    const nextVoice = automatic && upcoming?.index === index ? upcoming : null;
+    if (nextVoice) upcoming = null;
     interrupt();
+    preparedVoice = nextVoice;
     active = index;
     completed = false;
     if (message) message.hidden = true;
@@ -130,7 +149,7 @@ export function createGuidedReport(dialog, { speak, quiet, statusFor, relatedJob
     panel.replaceChildren(list);
     panel.scrollTop = 0;
     updateButtons();
-    if (playing) play(section, row, position);
+    if (playing) play(rows[active]);
   }
 
   previous.onclick = () => { if (active > 0) focus(active - 1); };
